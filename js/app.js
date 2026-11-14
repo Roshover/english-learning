@@ -848,6 +848,11 @@
     refreshRow.appendChild(refreshBtn);
     area.appendChild(refreshRow);
 
+    // 后端不可用、用本地词库兜底时，给一行轻量提示（复用现成 i18n key）
+    if (window.Dict.lastRandomSource && window.Dict.lastRandomSource() === 'local') {
+      area.appendChild(el('p', { class: 'ws-offline-hint scene-desc' }, [t('wordStudyOffline')]));
+    }
+
     // 4 张卡片
     var grid = el('div', { class: 'ws-grid' });
     wsCards.forEach(function (card, idx) {
