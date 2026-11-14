@@ -1293,6 +1293,34 @@
     if (el) el.textContent = message || '';
   }
 
+  /**
+   * 登录失败文案：
+   *   - 传输层问题（没有错误码 / 接口 404 / 响应不是 JSON）→ 友好提示，不把 HTTP 状态码抛给用户；
+   *   - 有业务错误码（EMAIL_TAKEN / INVALID_CREDENTIALS / VALIDATION_ERROR / TOO_MANY_REQUESTS）
+   *     一律原样显示服务端文案，不做任何改写。
+   */
+  function authErrorMessage(error) {
+    if (location.protocol === 'file:') {
+      return pick({
+        zh: '离线模式：请使用本地服务器或线上地址，或继续以游客身份使用。',
+        en: 'Offline mode: use a local server or the hosted site, or keep using the app as a guest.',
+      });
+    }
+
+    var code = error && error.code;
+    if (!code || code === 'NOT_FOUND') {
+      return pick({
+        zh: '无法连接账号服务，登录暂时不可用。你仍可以游客身份使用，数据保存在本机。',
+        en: 'Sign-in service is unreachable. You can keep using the app as a guest — your data stays on this device.',
+      });
+    }
+
+    return (
+      (error && error.message) ||
+      pick({ zh: '操作失败，请稍后再试', en: 'Something went wrong. Please try again.' })
+    );
+  }
+
   function updateAuthHeader() {
     var btn = authEl('authBtn');
     if (!btn) return;
@@ -1435,10 +1463,7 @@
         router();
       })
       .catch(function (error) {
-        setAuthError(
-          (error && error.message) ||
-            pick({ zh: '操作失败，请稍后再试', en: 'Something went wrong. Please try again.' })
-        );
+        setAuthError(authErrorMessage(error));
       })
       .then(function () {
         if (submit) submit.disabled = false;
