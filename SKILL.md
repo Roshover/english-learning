@@ -4,6 +4,14 @@
 > 本项目是**数据驱动**的：交互、样式、朗读、点词释义、生词本、笔记、复习中心等功能都写死在核心代码里。
 > **补充内容 = 只新增/编辑数据文件；核心代码一律不动。** 这样整体体验保持不变，也不会把项目改乱。
 
+> ⚠️ **全栈模式下，改完内容必须导入数据库（现在最容易踩的坑）**
+> 后端接口读的是 SQLite 数据库，**不读 `data/*.js`**。所以改完任何内容文件后必须执行：
+> ```bash
+> cd server && npm run import
+> ```
+> 否则 `http://localhost:3000` 打开的还是旧内容。
+> 纯静态模式（双击 `index.html` / GitHub Pages）例外：它直接读 `data/*.js`，刷新即生效。
+
 ---
 
 ## 🟢 使用方式（用户只需说一句）
@@ -45,7 +53,8 @@
 - `index.html`
 - `js/` 下任何文件（`app.js`、`dict.js`、`speech.js`、`i18n.js`、`wordbook.js`、`notes.js` 等）
 - `css/` 下任何文件
-- `data/dict-core.js`、`data/common-words.js`
+- `server/seed/dict-core.js` —— 词典种子（15000 词条 / 17098 变形，由 `tools/build-dict.mjs` 生成；前端已不再加载它，要改词典请重新生成而不是手改）
+- `data/common-words.js`
 - `tools/` 下任何文件
 
 > 不确定时：**只加不改**。加完必须运行校验脚本（见文末）确认通过再提交。
@@ -75,6 +84,7 @@
 ```
 
 完成后刷新网页即可看到新场景——**朗读、逐句练习、点词释义、生词本、笔记、复习中心全部自动生效**。
+> 全栈模式（访问 `http://localhost:3000`）下还要执行 `cd server && npm run import`，后端接口才会读到新内容。
 
 ---
 
@@ -165,8 +175,11 @@ node tools/check-content.mjs
 
 预览：
 ```bash
-python3 -m http.server 8080     # 打开 http://localhost:8080
+# 方式一：纯静态（无后端，直接双击 index.html 也可以）
+# 方式二：启动后端（推荐，功能最全；默认 http://localhost:3000）
+cd server && npm run dev
 ```
+> 全栈模式下记得先 `cd server && npm run import` 把内容导入数据库，否则页面看到的是旧内容。
 
 ---
 
@@ -256,4 +269,5 @@ window.RTE_SCENES['restaurant-order'] = {
 - [ ] 文件名 = 内部 `id` = 清单里登记的 id
 - [ ] 必填字段齐全，中英双语都填了
 - [ ] `node tools/check-content.mjs` 全部 ✓
+- [ ] 全栈模式下已执行 `cd server && npm run import`（纯静态模式不需要）
 - [ ] 本地预览过，首页能看到新场景，对话/词汇/朗读/点词都正常
