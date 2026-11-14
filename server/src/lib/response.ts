@@ -28,6 +28,12 @@ export function sendOk<T>(res: Response, data: T): void {
   res.status(200).json(body);
 }
 
+/** 创建成功响应（HTTP 201）。 */
+export function sendCreated<T>(res: Response, data: T): void {
+  const body: ApiSuccessBody<T> = { ok: true, data };
+  res.status(201).json(body);
+}
+
 /** 失败响应（HTTP 状态码由调用方决定，code 用大写下划线风格）。 */
 export function sendError(res: Response, status: number, code: string, message: string): void {
   const body: ApiErrorBody = { ok: false, error: { code, message } };

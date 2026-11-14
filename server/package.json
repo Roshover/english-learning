@@ -15,7 +15,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "node --import tsx --test src/app.test.ts src/content.test.ts src/security.test.ts src/dictionary.test.ts",
+    "test": "node --import tsx --test src/app.test.ts src/content.test.ts src/security.test.ts src/dictionary.test.ts src/auth.test.ts src/userData.test.ts",
     "import": "tsx src/scripts/import-content.ts",
     "import:dict": "tsx src/scripts/import-dict.ts"
   },
