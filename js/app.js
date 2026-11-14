@@ -67,6 +67,72 @@
     });
   }
 
+  // ---------- 数据来源：优先后端接口，失败则回退静态 data/*.js ----------
+  // 首屏等待上限：接口整体看门狗 2000ms（单个请求另有 1500ms 超时），
+  // 所以最坏情况下也会在 2.5 秒内进入降级路径。
+  var API_BUDGET_MS = 2000;
+
+  // 从分类清单里收集去重后的场景 id（保持清单顺序）
+  function collectSceneIds(cats) {
+    var ids = [];
+    cats.forEach(function (c) {
+      (c.sceneIds || []).forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
+    });
+    return ids;
+  }
+
+  /**
+   * 加载内容，填充 window.RTE_INDEX / RTE_PATTERNS / RTE_SCENES。
+   *   1) 先试后端接口：分类 → 句型 + 场景（后两者并行）；
+   *   2) 任何一步失败（含超时、分类为空）就整体回退到 data/*.js，静默处理；
+   *   3) 最后把 window.RTE_MODE 标成 'api' / 'static'，再回调。
+   */
+  function loadContent(done) {
+    var decided = false;   // 数据来源是否已确定（迟到的接口结果不再生效）
+    var watchdogId = 0;
+
+    function useStatic() {
+      if (decided) return;
+      decided = true;
+      if (watchdogId) { clearTimeout(watchdogId); watchdogId = 0; }
+      window.RTE_MODE = 'static';
+      loadScenes(function () { done(); });
+    }
+
+    function useApi(cats, patterns, scenes) {
+      if (decided) return;
+      decided = true;
+      if (watchdogId) { clearTimeout(watchdogId); watchdogId = 0; }
+      var byId = {};
+      scenes.forEach(function (s) { byId[s.id] = s; });
+      window.RTE_INDEX = { categories: cats };
+      window.RTE_PATTERNS = patterns;
+      window.RTE_SCENES = byId;
+      window.RTE_MODE = 'api';
+      console.info('[content] 数据来源：后端接口（' + cats.length + ' 个分类 / ' + scenes.length + ' 个场景）');
+      done();
+    }
+
+    // file:// 打开（双击 index.html）或 api.js 没加载成功，直接走静态
+    if (!window.API || window.API.isProbablyFileProtocol()) { useStatic(); return; }
+
+    watchdogId = setTimeout(useStatic, API_BUDGET_MS);
+
+    try {
+      window.API.getCategories().then(function (cats) {
+        if (!cats || !cats.length) throw new Error('分类为空');
+        var ids = collectSceneIds(cats);
+        return Promise.all([window.API.getPatterns(), window.API.getScenesBundle(ids)]).then(function (res) {
+          useApi(cats, res[0], res[1]);
+        });
+      }).catch(function () {
+        useStatic();   // 静默降级：不打印错误、不弹提示
+      });
+    } catch (e) {
+      useStatic();
+    }
+  }
+
   function scenesOfCategory(cat) {
     return cat.sceneIds.map(getScene).filter(Boolean);
   }
@@ -1183,6 +1249,6 @@
   updateReviewCount();
 
   window.I18N.applyStaticText();
-  // 先按清单加载所有场景文件，再渲染
-  loadScenes(function () { router(); });
+  // 先确定数据来源（后端接口或静态文件），再渲染
+  loadContent(function () { router(); });
 })();
