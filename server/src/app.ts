@@ -8,6 +8,7 @@
  *   JSON 解析 → 健康检查 → /api/v1 接口 → 私有路径拦截 → 静态前端 → 404 → 错误处理
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
@@ -79,6 +80,7 @@ export function createApp(db: DatabaseSync): express.Express {
  *   - 任何点文件/点目录（.git/、.env、.github/ ...）
  *   - 路径穿越（..）
  *   - *.db / *.db-wal / *.db-shm / *.sqlite 等数据库文件
+ *   - 任何形式的反斜杠（Windows 上 '\' 也是目录分隔符，见 isPrivatePath 的说明）
  */
 function blockPrivatePaths(req: Request, res: Response, next: NextFunction): void {
   if (!isPrivatePath(req.path)) {
@@ -88,35 +90,104 @@ function blockPrivatePaths(req: Request, res: Response, next: NextFunction): voi
   sendError(res, 404, 'NOT_FOUND', `未找到路由：${req.method} ${req.originalUrl}`);
 }
 
+/**
+ * 判断一个请求路径是否属于「不能公开」的路径。
+ *
+ * 这里刻意做了两层检查，任一层命中就拒绝：
+ *   第一层：字符串规则（反斜杠、空字节、路径穿越、点文件、server/、node_modules/、*.db ...）
+ *   第二层：把最终要读取的绝对路径算出来，确认它确实在 WEB_ROOT 内，
+ *           并且（存在时）用 realpath 复核，防止 8.3 短名、符号链接、结尾的点被系统忽略等花招。
+ *
+ * 为什么要专门管反斜杠：express.static 内部会用 path.join 拼路径，
+ * 而 Windows 上 '\' 与 '/' 等价，所以 `/server%5cpackage.json` 会被解析成 server\package.json
+ * 并直接返回文件内容。只按 '/' 切段是不够的。
+ */
 function isPrivatePath(rawPath: string): boolean {
-  let pathname: string;
+  // 1) 原始路径里出现反斜杠（含裸 0x5C）→ 一律拒绝。
+  if (rawPath.includes('\\')) {
+    return true;
+  }
+
+  // 2) URL 解码；非法的 %xx 直接视为可疑请求。
+  let decoded: string;
   try {
-    // req.path 是不带 query 的原始路径，这里先解码，防止 %2e%2e / %2e 之类的绕过。
-    pathname = decodeURIComponent(rawPath);
+    decoded = decodeURIComponent(rawPath);
   } catch {
     return true;
   }
 
-  const segments = pathname
-    .toLowerCase()
-    .split('/')
-    .filter((segment) => segment !== '');
-
-  if (segments.some((segment) => segment === '..')) {
+  // 解码后再查一次反斜杠、空字节，以及二次编码的分隔符（%5c / %2f / %00 一个字面量都不放过）。
+  if (decoded.includes('\\') || decoded.includes('\0')) {
+    return true;
+  }
+  if (/%5c|%2f|%00/i.test(decoded)) {
     return true;
   }
 
-  // 点文件 / 点目录（.git、.env、.github、.vscode ...）
-  if (segments.some((segment) => segment.startsWith('.'))) {
-    return true;
+  // 3) 按两种分隔符切段（此时 '\' 已被拒绝，保留 /[\\/]/ 是为了这段逻辑自身不依赖上一步）。
+  const segments = decoded.split(/[\\/]/).filter((segment) => segment !== '');
+
+  for (const segment of segments) {
+    // Windows 会忽略文件名结尾的点和空格（"server." 实际就是 "server"），先规整再比较。
+    const normalized = segment.replace(/[. ]+$/, '').toLowerCase();
+
+    if (segment === '..' || normalized === '..') {
+      return true; // 路径穿越
+    }
+    if (segment.includes(':')) {
+      return true; // NTFS 数据流（file::$DATA）/ 盘符
+    }
+    if (segment.startsWith('.')) {
+      return true; // 点文件 / 点目录
+    }
+    if (normalized === '' || normalized === '.') {
+      return true;
+    }
+    if (normalized === 'server' || normalized === 'node_modules') {
+      return true; // 后端目录与依赖目录
+    }
   }
 
-  // 后端目录与依赖目录
-  if (segments[0] === 'server' || segments[0] === 'node_modules') {
-    return true;
-  }
-
-  // 数据库文件及其侧车文件
+  // 4) 数据库文件及其侧车文件（结尾的点同样先去掉再判断）
   const lastSegment = segments[segments.length - 1] ?? '';
-  return /\.(db|db-wal|db-shm|sqlite|sqlite3)$/.test(lastSegment);
+  if (/\.(db|db-wal|db-shm|sqlite|sqlite3)$/i.test(lastSegment.replace(/[. ]+$/, ''))) {
+    return true;
+  }
+
+  // 5) 兜底：按最终绝对路径复核一次（与上面的字符串判断是双保险）。
+  return !isInsidePublicRoot(decoded);
+}
+
+/** 把 URL 路径映射成磁盘路径，并确认它真的落在 WEB_ROOT 内、且不在私有子目录下。 */
+function isInsidePublicRoot(urlPath: string): boolean {
+  const relativePath = urlPath.startsWith('/') ? urlPath : `/${urlPath}`;
+  // 用 './' 前缀保证 path.resolve 是「相对 WEB_ROOT」解析，而不是直接拼出绝对路径。
+  const candidate = path.resolve(WEB_ROOT, `.${relativePath}`);
+
+  if (!isInside(candidate, WEB_ROOT) || isPrivateTopLevel(candidate)) {
+    return false;
+  }
+
+  // 文件真实存在时再 realpath 复核：符号链接、8.3 短名、结尾点等最终都会落到真实路径上。
+  let realPath: string;
+  try {
+    realPath = fs.realpathSync(candidate);
+  } catch {
+    return true; // 文件不存在；交给 express.static 去 404 就行
+  }
+
+  return isInside(realPath, WEB_ROOT) && !isPrivateTopLevel(realPath);
+}
+
+/** target 是否等于 root 或位于 root 内部。 */
+function isInside(target: string, root: string): boolean {
+  const relative = path.relative(root, target);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+/** 绝对路径的第一段是否是私有目录（server / node_modules / 点目录）。 */
+function isPrivateTopLevel(target: string): boolean {
+  const relative = path.relative(WEB_ROOT, target);
+  const first = (relative.split(/[\\/]/)[0] ?? '').replace(/[. ]+$/, '').toLowerCase();
+  return first === 'server' || first === 'node_modules' || first.startsWith('.');
 }
