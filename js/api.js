@@ -159,3 +159,229 @@
     }
   };
 })();
+
+/* ============================================================
+ * Stage 4b 追加：认证与用户数据接口
+ *
+ * 只新增方法，不改动上面的内容接口实现。
+ * 与内容接口的区别：
+ *   1) 需要携带 Authorization: Bearer <token>（登录/注册除外）；
+ *   2) 认证/同步请求超时放宽到 5s；
+ *   3) 带了 token 的请求收到 401 时，清掉本地登录态（回到游客）并 reject。
+ * ============================================================ */
+(function () {
+  'use strict';
+
+  var BASE = window.RTE_API_BASE || '';
+  var TIMEOUT_MS = 5000;
+
+  function makeError(message, status, body) {
+    var error = new Error(message || '请求失败');
+    error.status = status || 0;
+    error.body = body || null;
+    if (body && body.error && body.error.code) error.code = body.error.code;
+    return error;
+  }
+
+  function currentToken() {
+    return window.Auth && typeof window.Auth.getToken === 'function' ? window.Auth.getToken() : null;
+  }
+
+  function notifyUnauthorized() {
+    if (window.Auth && typeof window.Auth.handleUnauthorized === 'function') {
+      window.Auth.handleUnauthorized();
+    }
+  }
+
+  /**
+   * 带鉴权的请求入口。
+   * options: { method, body, auth:false }；auth:false 用于登录/注册（不附带旧 token）。
+   * 成功 resolve 信封里的 data（204 时 resolve null）；失败 reject（Error 带 status / code / body）。
+   */
+  function authRequest(path, options) {
+    options = options || {};
+
+    return new Promise(function (resolve, reject) {
+      try {
+        if (location.protocol === 'file:') {
+          reject(makeError('离线模式：请使用本地服务器或线上地址', 0, null));
+          return;
+        }
+        if (typeof window.fetch !== 'function') {
+          reject(makeError('当前环境不支持 fetch', 0, null));
+          return;
+        }
+
+        var token = options.auth === false ? null : currentToken();
+        var headers = { Accept: 'application/json' };
+        if (options.body !== undefined) {
+          headers['Content-Type'] = 'application/json';
+        }
+        if (token) {
+          headers.Authorization = 'Bearer ' + token;
+        }
+
+        var controller = null;
+        if (typeof window.AbortController === 'function') {
+          controller = new window.AbortController();
+        }
+
+        var settled = false;
+        var timer = setTimeout(function () {
+          if (settled) return;
+          settled = true;
+          if (controller) {
+            try {
+              controller.abort();
+            } catch (e) {
+              /* 忽略 abort 自身异常 */
+            }
+          }
+          reject(makeError('请求超时，请检查网络后重试', 0, null));
+        }, TIMEOUT_MS);
+
+        var init = { method: options.method || 'GET', headers: headers };
+        if (options.body !== undefined) {
+          init.body = JSON.stringify(options.body);
+        }
+        if (controller) {
+          init.signal = controller.signal;
+        }
+
+        window.fetch(BASE + path, init).then(
+          function (res) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+
+            if (res.status === 204) {
+              resolve(null);
+              return;
+            }
+
+            res.text().then(
+              function (text) {
+                var body = null;
+                if (text) {
+                  try {
+                    body = JSON.parse(text);
+                  } catch (e) {
+                    body = null;
+                  }
+                }
+
+                if (!res.ok) {
+                  // 只有「带着 token 却被拒」才清登录态；登录接口的 401 不能把用户踢下线
+                  if (res.status === 401 && token) {
+                    notifyUnauthorized();
+                  }
+                  var message =
+                    body && body.error && body.error.message
+                      ? body.error.message
+                      : 'HTTP ' + res.status;
+                  reject(makeError(message, res.status, body));
+                  return;
+                }
+
+                if (body && body.ok === true) {
+                  resolve(body.data);
+                  return;
+                }
+                reject(makeError('接口返回格式不正确', res.status, body));
+              },
+              function () {
+                reject(makeError('读取响应失败', res.status, null));
+              }
+            );
+          },
+          function () {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(makeError('网络错误，请检查网络后重试', 0, null));
+          }
+        );
+      } catch (e) {
+        reject(makeError('请求出错', 0, null));
+      }
+    });
+  }
+
+  var API = window.API || {};
+
+  API.register = function (email, password, displayName) {
+    var body = { email: email, password: password };
+    if (displayName) body.displayName = displayName;
+    return authRequest('/api/v1/auth/register', { method: 'POST', auth: false, body: body });
+  };
+
+  API.login = function (email, password) {
+    return authRequest('/api/v1/auth/login', {
+      method: 'POST',
+      auth: false,
+      body: { email: email, password: password },
+    });
+  };
+
+  API.logout = function () {
+    return authRequest('/api/v1/auth/logout', { method: 'POST' });
+  };
+
+  API.me = function () {
+    return authRequest('/api/v1/auth/me');
+  };
+
+  API.getWordbook = function () {
+    return authRequest('/api/v1/wordbook');
+  };
+
+  API.addWord = function (entry) {
+    entry = entry || {};
+    return authRequest('/api/v1/wordbook', {
+      method: 'POST',
+      body: {
+        word: entry.word,
+        phonetic: entry.phonetic,
+        meaning: entry.meaning,
+        sceneId: entry.sceneId,
+        source: entry.source,
+      },
+    });
+  };
+
+  API.removeWord = function (word) {
+    return authRequest('/api/v1/wordbook/' + encodeURIComponent(String(word)), { method: 'DELETE' });
+  };
+
+  API.getNotes = function () {
+    return authRequest('/api/v1/notes');
+  };
+
+  API.putNote = function (sceneId, lineIndex, text) {
+    return authRequest(
+      '/api/v1/notes/' + encodeURIComponent(String(sceneId)) + '/' + encodeURIComponent(String(lineIndex)),
+      { method: 'PUT', body: { text: text } }
+    );
+  };
+
+  API.removeNote = function (sceneId, lineIndex) {
+    return authRequest(
+      '/api/v1/notes/' + encodeURIComponent(String(sceneId)) + '/' + encodeURIComponent(String(lineIndex)),
+      { method: 'DELETE' }
+    );
+  };
+
+  API.getPrefs = function () {
+    return authRequest('/api/v1/prefs');
+  };
+
+  API.putPrefs = function (patch) {
+    return authRequest('/api/v1/prefs', { method: 'PUT', body: patch || {} });
+  };
+
+  API.sync = function (payload) {
+    return authRequest('/api/v1/sync', { method: 'POST', body: payload || {} });
+  };
+
+  window.API = API;
+})();

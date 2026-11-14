@@ -1269,6 +1269,250 @@
   window.Notes.onChange(updateReviewCount);
   updateReviewCount();
 
+  // 生词变化（包括后端失败后的回滚）时，同步当前打开单词卡上的星标
+  window.WordBook.onChange(function () {
+    var card = document.querySelector('.word-card');
+    if (!card) return;
+    var wordEl = card.querySelector('.wc-word');
+    var star = card.querySelector('.wc-star');
+    if (!wordEl || !star) return;
+    var on = window.WordBook.has(wordEl.textContent.trim());
+    star.textContent = on ? '★' : '☆';
+    star.classList.toggle('on', on);
+  });
+
+  // ---------- 账号：顶部登录区 + 登录/注册浮层 ----------
+  var authMode = 'login'; // 'login' | 'register'
+
+  function authEl(id) {
+    return document.getElementById(id);
+  }
+
+  function setAuthError(message) {
+    var el = authEl('authError');
+    if (el) el.textContent = message || '';
+  }
+
+  function updateAuthHeader() {
+    var btn = authEl('authBtn');
+    if (!btn) return;
+
+    if (!window.Auth) {
+      btn.classList.add('hidden');
+      return;
+    }
+
+    var user = window.Auth.getUser();
+    if (window.Auth.isLoggedIn()) {
+      var label = (user && (user.displayName || user.email)) || pick({ zh: '账号', en: 'Account' });
+      if (label.length > 16) label = label.slice(0, 15) + '…';
+      btn.textContent = label;
+      btn.title = (user && user.email ? user.email + ' · ' : '') + pick({ zh: '账号', en: 'Account' });
+      btn.classList.add('logged-in');
+    } else {
+      btn.textContent = pick({ zh: '登录', en: 'Sign in' });
+      btn.title = pick({ zh: '登录 / 注册', en: 'Sign in / Sign up' });
+      btn.classList.remove('logged-in');
+    }
+  }
+
+  function renderAuthPanelState() {
+    var logged = !!(window.Auth && window.Auth.isLoggedIn());
+
+    ['authEmailRow', 'authPasswordRow', 'authNameRow', 'authSubmit', 'authSwitchMode'].forEach(function (id) {
+      var el = authEl(id);
+      if (!el) return;
+      var hide = logged || (id === 'authNameRow' && authMode !== 'register');
+      el.classList.toggle('hidden', hide);
+    });
+
+    var logoutBtn = authEl('authLogout');
+    if (logoutBtn) logoutBtn.classList.toggle('hidden', !logged);
+
+    var title = authEl('authTitle');
+    if (!title) return;
+    if (logged) {
+      var user = window.Auth.getUser() || {};
+      title.textContent = user.email || pick({ zh: '账号', en: 'Account' });
+    } else if (authMode === 'register') {
+      title.textContent = pick({ zh: '注册账号', en: 'Create account' });
+    } else {
+      title.textContent = pick({ zh: '登录', en: 'Sign in' });
+    }
+  }
+
+  function setAuthMode(mode) {
+    authMode = mode === 'register' ? 'register' : 'login';
+
+    var submit = authEl('authSubmit');
+    if (submit) {
+      submit.textContent =
+        authMode === 'register'
+          ? pick({ zh: '注册并登录', en: 'Create account' })
+          : pick({ zh: '登录', en: 'Sign in' });
+    }
+
+    var switcher = authEl('authSwitchMode');
+    if (switcher) {
+      switcher.textContent =
+        authMode === 'register'
+          ? pick({ zh: '已有账号？去登录', en: 'Have an account? Sign in' })
+          : pick({ zh: '没有账号？去注册', en: 'New here? Create an account' });
+    }
+
+    var password = authEl('authPassword');
+    if (password) {
+      password.setAttribute('autocomplete', authMode === 'register' ? 'new-password' : 'current-password');
+    }
+
+    setAuthError('');
+    renderAuthPanelState();
+  }
+
+  function openAuthPanel(mode) {
+    var panel = authEl('authPanel');
+    if (!panel) return;
+
+    if (!window.Auth) {
+      panel.classList.remove('hidden');
+      setAuthError(pick({ zh: '账号功能未加载', en: 'Account module is not loaded.' }));
+      return;
+    }
+
+    setAuthMode(mode || 'login');
+    panel.classList.remove('hidden');
+    panel.setAttribute('aria-hidden', 'false');
+
+    var email = authEl('authEmail');
+    if (email && !window.Auth.isLoggedIn()) {
+      setTimeout(function () { email.focus(); }, 0);
+    }
+  }
+
+  function closeAuthPanel() {
+    var panel = authEl('authPanel');
+    if (!panel) return;
+    panel.classList.add('hidden');
+    panel.setAttribute('aria-hidden', 'true');
+    setAuthError('');
+  }
+
+  function submitAuthForm(event) {
+    if (event) event.preventDefault();
+    if (!window.Auth || window.Auth.isLoggedIn()) return;
+
+    var emailInput = authEl('authEmail');
+    var passwordInput = authEl('authPassword');
+    var nameInput = authEl('authName');
+    var email = emailInput ? emailInput.value.trim() : '';
+    var password = passwordInput ? passwordInput.value : '';
+    var displayName = nameInput ? nameInput.value.trim() : '';
+
+    // 客户端只做最基本的格式提示，真正的错误以服务端返回为准
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setAuthError(pick({ zh: '请输入有效的邮箱地址', en: 'Please enter a valid email address.' }));
+      return;
+    }
+    if (password.length < 8) {
+      setAuthError(pick({ zh: '密码至少 8 位', en: 'Password must be at least 8 characters.' }));
+      return;
+    }
+
+    var submit = authEl('authSubmit');
+    if (submit) submit.disabled = true;
+    setAuthError('');
+
+    var action =
+      authMode === 'register'
+        ? window.Auth.register(email, password, displayName)
+        : window.Auth.login(email, password);
+
+    action
+      .then(function () {
+        if (passwordInput) passwordInput.value = '';
+        closeAuthPanel();
+        updateAuthHeader();
+        router();
+      })
+      .catch(function (error) {
+        setAuthError(
+          (error && error.message) ||
+            pick({ zh: '操作失败，请稍后再试', en: 'Something went wrong. Please try again.' })
+        );
+      })
+      .then(function () {
+        if (submit) submit.disabled = false;
+      });
+  }
+
+  (function wireAuthUi() {
+    var btn = authEl('authBtn');
+    if (btn) {
+      btn.addEventListener('click', function () { openAuthPanel('login'); });
+    }
+
+    var closeBtn = authEl('authClose');
+    if (closeBtn) closeBtn.addEventListener('click', closeAuthPanel);
+
+    var panel = authEl('authPanel');
+    if (panel) {
+      panel.addEventListener('click', function (event) {
+        if (event.target === panel) closeAuthPanel();
+      });
+    }
+
+    var form = authEl('authForm');
+    if (form) form.addEventListener('submit', submitAuthForm);
+
+    var switcher = authEl('authSwitchMode');
+    if (switcher) {
+      switcher.addEventListener('click', function () {
+        setAuthMode(authMode === 'register' ? 'login' : 'register');
+      });
+    }
+
+    var logoutBtn = authEl('authLogout');
+    if (logoutBtn) {
+      logoutBtn.addEventListener('click', function () {
+        if (!window.Auth) return;
+        logoutBtn.disabled = true;
+        window.Auth.logout()
+          .then(function () {
+            closeAuthPanel();
+            updateAuthHeader();
+            router();
+          })
+          .then(function () { logoutBtn.disabled = false; });
+      });
+    }
+
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') closeAuthPanel();
+    });
+
+    updateAuthHeader();
+    if (!window.Auth) return;
+
+    if (window.I18N && typeof window.I18N.onChange === 'function') {
+      window.I18N.onChange(function () { updateAuthHeader(); });
+    }
+
+    window.Auth.onChange(function () {
+      updateAuthHeader();
+      var authPanel = authEl('authPanel');
+      if (authPanel && !authPanel.classList.contains('hidden')) renderAuthPanelState();
+    });
+
+    // 登录后本地数据同步完成：角标与当前页面重新渲染
+    window.addEventListener('rte:data-synced', function () {
+      updateReviewCount();
+      router();
+    });
+
+    // 静默校验本地令牌：401 会自动回到游客态，不阻塞首屏渲染
+    window.Auth.restore();
+  })();
+
   window.I18N.applyStaticText();
   // 先确定数据来源（后端接口或静态文件），再渲染
   loadContent(function () { router(); });
