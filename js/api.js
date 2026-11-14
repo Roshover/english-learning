@@ -146,6 +146,16 @@
     /** GET /api/v1/glossary/:word */
     getGlossary: function (word) {
       return request('/api/v1/glossary/' + encodeURIComponent(String(word)));
+    },
+
+    /** GET /api/v1/dictionary/:word —— 服务端词典（含词形还原） */
+    getDictionaryEntry: function (word) {
+      return request('/api/v1/dictionary/' + encodeURIComponent(String(word)));
+    },
+
+    /** GET /api/v1/dictionary/random?count=N —— 随机取词（精学单词） */
+    getRandomWords: function (count) {
+      return request('/api/v1/dictionary/random?count=' + encodeURIComponent(String(count)));
     }
   };
 })();

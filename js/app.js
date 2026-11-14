@@ -316,14 +316,13 @@
       });
     }
 
-    // 1) 先用已加载的词库（场景/glossary/common/已缓存的大词典）即时查
+    // 1) 先用本地词库（场景/glossary/common）即时查，不联网
     var eager = window.Dict.lookupLocal(rawWord, vocab);
     if (eager) { renderLocal(eager); return; }
 
-    // 2) 没命中 → 懒加载大词典再查 → 仍没有则联网兜底
-    window.Dict.ensureDict().then(function () {
+    // 2) 本地没有 → 问后端词典服务 → 仍没有则联网兜底
+    window.Dict.lookup(rawWord, vocab).then(function (local) {
       if (wordCardEl !== card) return;
-      var local = window.Dict.lookupLocal(rawWord, vocab);
       if (local) renderLocal(local);
       else renderOnline();
     });
@@ -817,15 +816,16 @@
       ])
     ]));
 
-    window.Dict.ensureDict().then(function () {
-      if (!window.RTE_DICT) {
+    // 词库在服务端：随机取词是异步的；拿不到就显示「暂无可学单词」空状态
+    window.Dict.randomWords(4).then(function (cards) {
+      if (!cards || !cards.length) {
         app.appendChild(el('div', { class: 'empty-state' }, [
           el('div', { class: 'empty-emoji' }, ['📖']),
           el('p', {}, [t('wordStudyNoDict')])
         ]));
         return;
       }
-      wsCards = window.Dict.randomWords(4);
+      wsCards = cards;
       renderWordCards();
     });
   }
@@ -840,8 +840,10 @@
     var refreshRow = el('div', { class: 'ws-refresh-row' });
     var refreshBtn = el('button', { class: 'ctrl-btn primary' }, ['🔄 ' + t('wordStudyRefresh')]);
     refreshBtn.addEventListener('click', function () {
-      wsCards = window.Dict.randomWords(4);
-      renderWordCards();
+      window.Dict.randomWords(4).then(function (cards) {
+        wsCards = cards;
+        renderWordCards();
+      });
     });
     refreshRow.appendChild(refreshBtn);
     area.appendChild(refreshRow);
@@ -895,34 +897,48 @@
     body.appendChild(loading);
     app.appendChild(body);
 
-    window.Dict.ensureDict().then(function () {
-      return window.Dict.fetchWordDetail(decodeURIComponent(word));
-    }).then(function (detail) {
+    var rawWord = decodeURIComponent(word);
+
+    window.Dict.fetchWordDetail(rawWord).then(function (detail) {
       clear(body);
       if (!detail) {
-        // 离线降级
-        var localHit = window.Dict.lookupLocal(decodeURIComponent(word), null);
-        body.appendChild(el('div', { class: 'wd-offline-warn' }, ['⚠️ ' + t('wordStudyOffline')]));
-        if (localHit) {
-          body.appendChild(el('div', { class: 'wd-fallback' }, [
-            localHit.phonetic ? el('div', { class: 'wd-phon' }, [localHit.phonetic]) : null,
-            localHit.pos ? el('div', { class: 'wd-pos-badge' }, [localHit.pos]) : null,
-            localHit.meaning ? el('div', { class: 'wd-zh-main' }, [
-              typeof localHit.meaning === 'string' ? localHit.meaning : (localHit.meaning.zh || localHit.meaning.en || '')
-            ]) : null
-          ]));
-        }
+        // 离线降级：尽量给出服务端词典 / 本地词库里的中文释义
+        return window.Dict.lookup(rawWord, null).then(function (localHit) {
+          body.appendChild(el('div', { class: 'wd-offline-warn' }, ['⚠️ ' + t('wordStudyOffline')]));
+          if (localHit) {
+            body.appendChild(el('div', { class: 'wd-fallback' }, [
+              localHit.phonetic ? el('div', { class: 'wd-phon' }, [localHit.phonetic]) : null,
+              localHit.pos ? el('div', { class: 'wd-pos-badge' }, [localHit.pos]) : null,
+              localHit.meaning ? el('div', { class: 'wd-zh-main' }, [
+                typeof localHit.meaning === 'string' ? localHit.meaning : (localHit.meaning.zh || localHit.meaning.en || '')
+              ]) : null
+            ]));
+          }
+        });
+      }
+
+      // 英文详情来自在线词典；中文总释义在线没给时，用服务端词典补上
+      if (detail.zhMeaning) {
+        renderWordDetailContent(body, detail);
         return;
       }
-      renderWordDetailContent(body, detail);
+      return window.Dict.lookup(rawWord, null).then(function (localHit) {
+        if (localHit && localHit.meaning) {
+          detail.zhMeaning = typeof localHit.meaning === 'string'
+            ? localHit.meaning
+            : (localHit.meaning.zh || '');
+        }
+        renderWordDetailContent(body, detail);
+      });
     });
 
     // 底部操作栏
     var actions = el('div', { class: 'wd-actions' });
     var nextBtn = el('button', { class: 'ctrl-btn primary' }, ['🎲 ' + t('wordStudyNext')]);
     nextBtn.addEventListener('click', function () {
-      var arr = window.Dict.randomWords(1);
-      if (arr.length) location.hash = '#/words/' + encodeURIComponent(arr[0].word);
+      window.Dict.randomWords(1).then(function (arr) {
+        if (arr.length) location.hash = '#/words/' + encodeURIComponent(arr[0].word);
+      });
     });
     actions.appendChild(nextBtn);
     app.appendChild(actions);

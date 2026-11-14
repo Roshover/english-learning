@@ -1,7 +1,12 @@
 /**
  * dict.js — 单词查询
- * lookupLocal：先查场景词汇，再查通用词库（离线、即时）。
- * fetchOnline：本地查不到时，调用免费词典 API（HTTPS、无需 key）补英文释义。
+ *
+ * 两级查询：
+ *   1. lookupLocal：只查本地静态数据（场景词汇 → glossary → common-words），同步、即时、不联网；
+ *   2. lookup：本地没有再问后端词典服务 /api/v1/dictionary/:word（1.5 万词，含词形还原）。
+ *
+ * 大词典（原 data/dict-core.js，1.5MB）已迁到服务端，前端不再下载。
+ * fetchOnline / fetchExample / fetchWordDetail 仍然由浏览器直连第三方词典 API。
  */
 (function () {
   'use strict';
@@ -29,7 +34,8 @@
     return null;
   }
 
-  // 从下载生成的大词典（ECDICT 子集）里查一个变体，含词形还原
+  // 大词典已迁到服务端（window.RTE_DICT 不再加载）。保留这个函数是因为 fetchWordDetail
+  // 仍会调用它补中文释义；正常情况下返回 null，由后端词典服务负责。
   function matchDict(v) {
     var dict = window.RTE_DICT;
     if (!dict) return null;
@@ -40,50 +46,56 @@
     return { phonetic: hit[0] || '', meaning: { zh: hit[1] || '' } };
   }
 
-  /** 本地查询：场景词汇 → glossary.js → common-words.js → 大词典(dict-core.js)。返回统一结构或 null */
+  /** 本地查询（同步、不联网）：场景词汇 → glossary.js → common-words.js。返回统一结构或 null */
   function lookupLocal(raw, sceneVocab) {
     var vs = variants(raw);
     var glossary = window.RTE_GLOSSARY || {};
     var common = window.RTE_COMMON || {};
-    var vocabHit = null, glossHit = null, commonHit = null, dictHit = null;
+    var vocabHit = null, glossHit = null, commonHit = null;
     for (var i = 0; i < vs.length; i++) {
       if (!vocabHit) vocabHit = matchVocab(sceneVocab, vs[i]);
       if (!glossHit) glossHit = glossary[vs[i]] || null;
       if (!commonHit && typeof common[vs[i]] === 'string') commonHit = { meaning: { zh: common[vs[i]] } };
-      if (!dictHit) dictHit = matchDict(vs[i]);
     }
-    if (!vocabHit && !glossHit && !commonHit && !dictHit) return null;
+    if (!vocabHit && !glossHit && !commonHit) return null;
     var rich = vocabHit || glossHit;
     return {
       word: (rich && rich.word) || String(raw).replace(/[^A-Za-z'-]/g, ''),
-      phonetic: (rich && rich.phonetic) || (dictHit && dictHit.phonetic) || '',
+      phonetic: (rich && rich.phonetic) || '',
       pos: (rich && rich.pos) || '',
-      meaning: (rich && rich.meaning) || (commonHit && commonHit.meaning) || (dictHit && dictHit.meaning) || null,
+      meaning: (rich && rich.meaning) || (commonHit && commonHit.meaning) || null,
       example: (rich && rich.example) || '',
       collocations: (glossHit && glossHit.collocations) || (vocabHit && vocabHit.collocations) || [],
-      source: vocabHit ? 'vocab' : (glossHit ? 'glossary' : (commonHit ? 'common' : 'dict'))
+      source: vocabHit ? 'vocab' : (glossHit ? 'glossary' : 'common')
     };
   }
 
-  // ---- 大词典懒加载：首次点词时才加载 data/dict-core.js（若不存在则安静跳过） ----
-  var dictState = 'idle'; // idle | loading | done
-  var dictPromise = null;
-  function ensureDict() {
-    if (dictState === 'done') return Promise.resolve();
-    if (dictPromise) return dictPromise;
-    if (window.RTE_DICT) { dictState = 'done'; return Promise.resolve(); }
-    dictState = 'loading';
-    dictPromise = new Promise(function (resolve) {
-      var s = document.createElement('script');
-      s.src = 'data/dict-core.js';
-      s.async = true;
-      s.onload = function () { dictState = 'done'; resolve(); };
-      s.onerror = function () { dictState = 'done'; resolve(); }; // 没生成词典文件也不报错
-      document.head.appendChild(s);
-    });
-    return dictPromise;
+  /**
+   * 异步查询：本地快路径 → 后端词典服务。
+   * 返回与 lookupLocal 完全相同的统一结构；任何失败（无网 / 后端没起 / 404 / file://）
+   * 都 resolve(null)，绝不 reject，调用方可以放心接着走在线兜底。
+   */
+  function lookup(raw, sceneVocab) {
+    var local = lookupLocal(raw, sceneVocab);
+    if (local) return Promise.resolve(local);
+
+    var w = String(raw || '').toLowerCase().replace(/[^a-z']/g, '');
+    if (!w) return Promise.resolve(null);
+    if (!window.API || window.API.isProbablyFileProtocol()) return Promise.resolve(null);
+
+    return window.API.getDictionaryEntry(w).then(function (entry) {
+      if (!entry || !entry.word) return null;
+      return {
+        word: entry.word,
+        phonetic: entry.phonetic || '',
+        pos: '',
+        meaning: { zh: entry.translationZh || '' },
+        example: '',
+        collocations: [],
+        source: 'dict'
+      };
+    }).catch(function () { return null; });
   }
-  function dictReady() { return dictState === 'done' || !!window.RTE_DICT; }
 
   // 源 1：MyMemory 翻译（免费无 key，给中文释义），支持 CORS
   function fetchChinese(w) {
@@ -192,45 +204,31 @@
     }).catch(function () { return null; });
   }
 
-  // 专有名词/不适合学习的词的中文释义特征
-  var PROPER_NOUN_RE = /^[a-z]?\.\s*[一-鿿]*[·•]|人名|地名|姓氏|城市|国家|州名|县名|岛名|山名|河名|湖名|海名|港名|纳粹|王朝|朝代/;
-
-  /** 从离线字典随机抽 N 个单词。返回 [{word, phonetic, zh}] */
+  /**
+   * 随机取 N 个适合学习的词（走服务端 /api/v1/dictionary/random）。
+   * 返回 Promise<[{word, phonetic, zh}]>；失败 resolve([])，不 reject。
+   */
   function randomWords(count) {
-    var dict = window.RTE_DICT;
-    if (!dict) return [];
-    var keys = Object.keys(dict);
-    if (!keys.length) return [];
-    var result = [];
-    var used = {};
-    var maxAttempts = count * 20;
-    var attempts = 0;
-    while (result.length < count && attempts < maxAttempts) {
-      attempts++;
-      var idx = Math.floor(Math.random() * keys.length);
-      var w = keys[idx];
-      if (used[w]) continue;
-      if (w.length < 3 || w.length > 15) continue;
-      if (/[^a-z]/.test(w)) continue;
-      var entry = dict[w];
-      var zh = entry[1] || '';
-      // 过滤专有名词（人名、地名等）
-      if (PROPER_NOUN_RE.test(zh)) continue;
-      // 过滤纯名词解释里只有"某某人/某某地"的条目
-      if (/^n\.\s*$/.test(zh) || zh.length < 4) continue;
-      used[w] = true;
-      result.push({ word: w, phonetic: entry[0] || '', zh: zh });
-    }
-    return result;
+    var n = count || 4;
+    if (!window.API || window.API.isProbablyFileProtocol()) return Promise.resolve([]);
+    return window.API.getRandomWords(n).then(function (list) {
+      if (!Array.isArray(list)) return [];
+      return list.map(function (item) {
+        return {
+          word: item.word,
+          phonetic: item.phonetic || '',
+          zh: item.translationZh || ''
+        };
+      });
+    }).catch(function () { return []; });
   }
 
   window.Dict = {
     lookupLocal: lookupLocal,
+    lookup: lookup,
     fetchOnline: fetchOnline,
     fetchExample: fetchExample,
     fetchWordDetail: fetchWordDetail,
-    randomWords: randomWords,
-    ensureDict: ensureDict,
-    dictReady: dictReady
+    randomWords: randomWords
   };
 })();

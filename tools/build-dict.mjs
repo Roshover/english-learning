@@ -18,7 +18,7 @@ import https from 'node:https';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const OUT = path.resolve(__dirname, '../data/dict-core.js');
+const OUT = path.resolve(__dirname, '../server/seed/dict-core.js');
 const CSV_URL = 'https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.csv';
 
 const LIMIT = parseInt(process.argv[2], 10) || 15000;

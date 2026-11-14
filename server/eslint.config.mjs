@@ -4,8 +4,8 @@ import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  // dist 是编译产物，node_modules 是依赖，都不需要 lint
-  { ignores: ['dist/', 'node_modules/'] },
+  // dist 是编译产物，node_modules 是依赖，seed 是生成的大词典数据，都不需要 lint
+  { ignores: ['dist/', 'node_modules/', 'seed/'] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

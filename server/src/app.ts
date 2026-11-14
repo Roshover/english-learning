@@ -15,6 +15,7 @@ import type { NextFunction, Request, Response } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { sendError } from './lib/response.js';
 import { createContentRouter } from './routes/content.js';
+import { createDictionaryRouter } from './routes/dictionary.js';
 
 /**
  * 前端静态资源根目录 = 仓库根（index.html / css / js / data 所在的地方）。
@@ -35,6 +36,7 @@ export function createApp(db: DatabaseSync): express.Express {
 
   // 业务接口
   app.use('/api/v1', createContentRouter(db));
+  app.use('/api/v1', createDictionaryRouter(db));
 
   // 静态托管之前先挡掉不该公开的路径（见 isPrivatePath 的说明）。
   app.use(blockPrivatePaths);
