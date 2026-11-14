@@ -383,5 +383,25 @@
     return authRequest('/api/v1/sync', { method: 'POST', body: payload || {} });
   };
 
+  // ---------- Stage 5b 追加：复习调度 ----------
+
+  /** GET /api/v1/review/queue?limit=N —— 到期复习队列 */
+  API.getReviewQueue = function (limit) {
+    return authRequest('/api/v1/review/queue?limit=' + encodeURIComponent(String(limit || 100)));
+  };
+
+  /** POST /api/v1/review/:word/answer —— 提交一次评分（0~5） */
+  API.answerReview = function (word, rating) {
+    return authRequest('/api/v1/review/' + encodeURIComponent(String(word)) + '/answer', {
+      method: 'POST',
+      body: { rating: rating },
+    });
+  };
+
+  /** GET /api/v1/review/stats —— 复习统计 */
+  API.getReviewStats = function () {
+    return authRequest('/api/v1/review/stats');
+  };
+
   window.API = API;
 })();

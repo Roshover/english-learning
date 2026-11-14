@@ -536,3 +536,60 @@ body {
   .auth-btn { max-width: 96px; font-size: 13px; padding: 6px 10px; }
   .auth-card { padding: 22px 18px 18px; }
 }
+
+/* ---------- 复习模式（Stage 5b 追加） ---------- */
+.review-entry { margin-bottom: 16px; display: flex; }
+.review-start { width: 100%; }
+.review-start.is-empty { opacity: .6; cursor: default; }
+.review-start.is-empty:hover { border-color: var(--border); color: var(--text); }
+
+.review-progress { color: var(--text-faint); font-size: 13px; margin: 4px 0 12px; }
+.review-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow); padding: 28px 24px;
+}
+.review-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.review-word { font-size: 30px; font-weight: 700; letter-spacing: -.5px; }
+.review-phon { color: var(--text-soft); font-size: 15px; }
+.review-show { margin-top: 22px; width: 100%; }
+
+.review-meaning { margin-top: 18px; padding-top: 16px; border-top: 1px dashed var(--border); }
+.review-meaning-zh { font-size: 16px; line-height: 1.6; }
+.review-collos { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+.review-collo { font-size: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
+.review-collo-en { color: var(--primary); }
+.review-collo-zh { color: var(--text-soft); }
+
+.review-ratings { margin-top: 20px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.review-rating {
+  padding: 12px 6px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text); font-size: 15px; cursor: pointer;
+  transition: all .15s ease;
+}
+.review-rating:hover:not(:disabled) { border-color: var(--primary); color: var(--primary); }
+.review-rating:disabled { opacity: .5; cursor: default; }
+.review-rating[data-rating="0"] { color: var(--accent); }
+
+.review-submit-error { margin-top: 12px; color: var(--accent); font-size: 14px; }
+.review-foot { margin-top: 22px; display: flex; justify-content: flex-end; }
+
+.review-done {
+  text-align: center; padding: 40px 20px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+}
+.review-done-emoji { font-size: 44px; }
+.review-done p { font-size: 18px; margin: 12px 0 20px; }
+.review-done .ctrl-btn { margin: 0 6px; }
+
+.review-error {
+  padding: 24px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius);
+}
+.review-loading { padding: 24px; color: var(--text-soft); }
+
+@media (max-width: 600px) {
+  .review-ratings { grid-template-columns: repeat(2, 1fr); }
+  .review-word { font-size: 26px; }
+  .review-card { padding: 22px 18px; }
+}

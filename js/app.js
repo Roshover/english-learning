@@ -1160,8 +1160,16 @@
 
   function renderReviewBody(body) {
     clear(body);
-    if (reviewTab === 'notes') renderNotesList(body);
-    else renderWordList(body);
+    if (reviewTab === 'notes') {
+      renderNotesList(body);
+      return;
+    }
+
+    // 生词本页顶部：已登录时显示「开始复习」入口（未登录不渲染）
+    if (window.Review) {
+      window.Review.renderEntry(body, function () { renderReviewBody(body); });
+    }
+    renderWordList(body);
   }
 
   function renderWordList(body) {
