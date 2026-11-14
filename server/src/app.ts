@@ -17,6 +17,7 @@ import { sendError } from './lib/response.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createContentRouter } from './routes/content.js';
 import { createDictionaryRouter } from './routes/dictionary.js';
+import { createReviewRouter } from './routes/review.js';
 import { createUserDataRouter } from './routes/userData.js';
 
 /**
@@ -41,6 +42,7 @@ export function createApp(db: DatabaseSync): express.Express {
   app.use('/api/v1', createDictionaryRouter(db));
   app.use('/api/v1', createAuthRouter(db));
   app.use('/api/v1', createUserDataRouter(db));
+  app.use('/api/v1', createReviewRouter(db));
 
   // 静态托管之前先挡掉不该公开的路径（见 isPrivatePath 的说明）。
   app.use(blockPrivatePaths);
