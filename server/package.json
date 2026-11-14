@@ -1,0 +1,33 @@
+{
+  "name": "real-talk-english-server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "实战英语 Real-Talk English 后端 API",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "node --import tsx --test src/app.test.ts"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9",
+    "@types/express": "^4.17",
+    "@types/node": "^22",
+    "eslint": "^9",
+    "prettier": "^3",
+    "tsx": "^4",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8"
+  }
+}

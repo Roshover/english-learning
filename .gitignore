@@ -7,3 +7,15 @@
 
 # 日志/临时
 *.log
+
+# Node.js 后端（server/）
+node_modules/
+dist/
+.env
+.env.local
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.npm-cache/
+coverage/
