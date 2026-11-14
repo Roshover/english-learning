@@ -10,6 +10,8 @@
  *   - 未登录时完全不渲染入口（与旧的复习中心一致）；
  *   - 队列/提交失败都给出友好文案，绝不把 HTTP 状态码抛给用户；
  *   - 提交失败停在当前卡片，允许重试（不静默跳过）；
+ *   - 答错的词在本轮末尾再出现一次（每个词每轮最多一次），但服务端 SM-2
+ *     状态不变（答错仍是 1 天后到期）；
  *   - 用 session 标记作废迟到的异步结果，退出后不再改动界面。
  */
 (function () {
@@ -138,6 +140,8 @@
       answered: false,
       busy: false,
       cancelled: false,
+      // 本轮已重排过的词（小写）：每个词每轮最多重排一次，避免死循环
+      requeued: Object.create(null),
     };
     session = current;
 
@@ -339,6 +343,16 @@
       .then(function () {
         if (session !== current || current.cancelled) return;
         current.busy = false;
+
+        // 答错（rating < 3）→ 追加到本轮队列末尾再练一次；
+        // 但同一个词每轮只重排一次，防止连续答错导致无限循环。
+        // 只影响本轮 UI 顺序，不改变服务端 SM-2 状态（答错仍是明天到期）。
+        var key = String(item.word || '').toLowerCase();
+        if (rating < 3 && !current.requeued[key]) {
+          current.requeued[key] = true;
+          current.items.push(item);
+        }
+
         current.index += 1;
         if (current.index >= current.items.length) {
           renderDone(current, false);

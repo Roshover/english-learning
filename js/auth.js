@@ -214,7 +214,10 @@
   /**
    * 启动时校验令牌：
    *   401 → 清除本地登录态，静默回游客；
-   *   网络失败 → 保持「离线已登录」，等写操作失败时再回滚。
+   *   网络失败 → 保持「离线已登录」，等写操作失败时再回滚；
+   *   校验成功 → 后台拉取一次服务端数据并合并到本地（跨设备同步的关键路径）。
+   * 注意：拉取不阻塞首屏——restore() 在 me() 成功后立刻 resolve，
+   * syncLocalData() 异步完成后通过 rte:data-synced 事件刷新界面。
    */
   function restore() {
     if (!token) return Promise.resolve(false);
@@ -227,6 +230,9 @@
           writeJson(USER_KEY, user);
           notify();
         }
+
+        // 令牌有效：拉取 + 合并服务端数据（失败会在 syncLocalData 内静默处理）
+        syncLocalData();
         return true;
       })
       .catch(function (error) {

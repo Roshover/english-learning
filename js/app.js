@@ -1536,9 +1536,19 @@
       if (authPanel && !authPanel.classList.contains('hidden')) renderAuthPanelState();
     });
 
-    // 登录后本地数据同步完成：角标与当前页面重新渲染
+    // 登录/恢复登录后本地数据同步完成：刷新角标，必要时重渲染当前页面
     window.addEventListener('rte:data-synced', function () {
       updateReviewCount();
+
+      // 复习进行中：只更新角标，绝不重渲染（否则会把当前卡片冲掉）
+      if (window.Review && window.Review.isActive()) return;
+
+      // 停在复习中心时，把生词本/笔记列表按最新数据重画
+      if ((location.hash || '').indexOf('#/review') === 0) {
+        renderReview();
+        return;
+      }
+
       router();
     });
 
