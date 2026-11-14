@@ -9,13 +9,14 @@
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/copy-migrations.mjs",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "node --import tsx --test src/app.test.ts"
+    "test": "node --import tsx --test src/app.test.ts src/content.test.ts",
+    "import": "tsx src/scripts/import-content.ts"
   },
   "dependencies": {
     "express": "^4.21.2"
