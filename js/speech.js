@@ -137,6 +137,11 @@
     return null;
   }
 
+  /** 明确标记为云端的语音（localService === false）。本地/未知一律不用看门狗。 */
+  function isCloudVoice(v) {
+    return !!v && v.localService === false;
+  }
+
   function clearWatchdog() {
     if (watchdogTimer) {
       clearTimeout(watchdogTimer);
@@ -145,9 +150,11 @@
   }
 
   /**
-   * 朗读一段文本，并挂「是否收到 start」看门狗：
+   * 朗读一段文本。只有**云端语音**才挂「是否收到 start」看门狗：
    *   1200ms 内没收到 start → 判定这条语音出不了声 → 记黑名单 → 换成最佳本地语音重播一次。
-   * 只重试一次，避免无限循环；重试的 utterance 仍然受 stop() 的代次保护。
+   * 本地语音完全不武装：蓝牙耳机唤醒音频流、系统首次合成都可能让 start 慢于阈值，
+   * 一旦被看门狗 cancel 就会变成“静音”，这正是要避免的。
+   * 重试的 utterance 仍然受 stop() 的代次保护。
    */
   function startUtterance(myGen, text, voice, handlers, allowRetry) {
     var u = buildUtterance(text, voice);
@@ -174,12 +181,12 @@
       if (abandoned || started || myGen !== stopGen) return;
 
       // 云端语音没出声：记进本次会话黑名单，换本地语音重播一次
-      if (voice && !isLocalVoice(voice)) {
+      if (isCloudVoice(voice)) {
         failedVoices[voice.name] = true;
       }
       try { synth.cancel(); } catch (e) {}
 
-      if (allowRetry && voice && !isLocalVoice(voice)) {
+      if (allowRetry && isCloudVoice(voice)) {
         var fallback = bestLocalVoice();
         if (fallback && fallback.name !== voice.name) {
           abandoned = true;
@@ -211,17 +218,20 @@
         finish();
         return;
       }
-      // 还没 start 就报错，按“出不了声”处理
+      // 还没 start 就报错：云端语音走回退；本地语音按结束处理（不做重试）
       fallbackOrFinish();
     };
 
-    timer = setTimeout(function () {
-      timer = null;
-      watchdogTimer = null;
-      if (myGen !== stopGen || abandoned || started) return;
-      fallbackOrFinish();
-    }, FAIL_TIMEOUT_MS);
-    watchdogTimer = timer;
+    // 关键：本地语音不挂看门狗（慢启动也不能被自己 cancel 掉）
+    if (isCloudVoice(voice)) {
+      timer = setTimeout(function () {
+        if (watchdogTimer === timer) watchdogTimer = null;
+        timer = null;
+        if (myGen !== stopGen || abandoned || started) return;
+        fallbackOrFinish();
+      }, FAIL_TIMEOUT_MS);
+      watchdogTimer = timer;
+    }
 
     synth.speak(u);
   }
