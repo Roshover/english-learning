@@ -1,7 +1,7 @@
 # 项目进度与交接记录
 
-> 最后更新：2026-11-15（Stage docs 验收通过的当天）
-> 分支：`backend`　HEAD：`3262ab6`　最近 tag：`stage-docs`
+> 最后更新：2026-11-30（修完「朗读静音」bug 的当天）
+> 分支：`backend`　HEAD：`1f09dc4`　最近 tag：`stage-docs`
 > 这份文件是给「下一次继续做」用的：现状、怎么验证、待办、以及必须由用户拍板的决策。
 
 ---
@@ -97,6 +97,10 @@ cd .. && node tools/check-content.mjs
 | `verify-count.mjs` | `count` / `limit` 夹取行为 13 组边界 |
 | `count-pool.mjs` | 复算离线「精学单词」候选词池总数 |
 | `check-paths.mjs` | 把文档里提到的项目路径逐个 `existsSync` |
+| `accept-slow-local.mjs` | Chrome：慢启动（1300ms 打桩）本地语音不许被看门狗误杀；连读/stop/语音清单 14 项 |
+| `accept-cloud-fallback.mjs` | Edge（有 46 条真实云端语音）：云端语音静默 → 1.2s 回退本地并出声；黑名单；stop 不补播 13 项 |
+| `probe-ui-selects.mjs` | 查语音下拉状态（默认项/选中项/标注）与真实点击是否命中 |
+| `probe-sentence-click.mjs` | 点句子（非单词区）是否朗读、点单词是否只弹释义 |
 | `clean-db.mjs` | 删掉真实库里残留的测试账号（`@example.com` / `@test.dsh`） |
 
 ---
@@ -131,8 +135,9 @@ cd .. && node tools/check-content.mjs
 
 ## 六、踩过的坑（别重复）
 
-- **PowerShell 改文件编码会毁中文**：`Get-Content -Raw | Set-Content` 在中文源码上会把 UTF-8 弄坏（曾把验收脚本写得编译不过）。要改文件用编辑器工具，不要用它做批量替换。
-- **PowerShell 传 JSON 给 curl 会剥双引号** → 接口 500。正确做法：JSON 写文件 + `-d "@body.json"`（`server/README.md` 里就是这么写的）。
+- **PowerShell 改文件编码会毁中文**：`Get-Content -Raw | Set-Content` 在中文源码上会把 UTF-8 弄坏（曾把验收脚本写得编译不过）。**本机是 Windows PowerShell 5.1，不是 pwsh 7**：`-Encoding utf8NoBOM` 不支持，`Set-Content` 默认写 ANSI。要改文件用编辑器工具；实在要用 shell，用 `[IO.File]::WriteAllText($abs, $s, (New-Object System.Text.UTF8Encoding($false)))`，且**必须是绝对路径**（`[IO.File]` 不走 PowerShell 的 `cd`）。`Set-Content` 在绑定参数失败前就可能已经建出 0 字节文件，记得回头 `git status` 看一眼。
+- **`html { scroll-behavior: smooth }` 会让 CDP 的 `scrollIntoView()` 不同步**：刚调用完立刻读 `getBoundingClientRect()` 拿到的还是旧坐标，导致 `Input.dispatchMouseEvent` 点到屏幕外、元素没被点到。用 `scrollIntoView({ block: 'center', behavior: 'instant' })`。
+- **CDP 测「真实点击」必须先用真鼠标点一下页面拿用户激活**：没有激活时 Chrome 的 `speechSynthesis` 会直接 `error:not-allowed`，看着像"没声音"的 bug。`Runtime.evaluate` 传 `userGesture: true` 也行。
 - **`Page.navigate` 到 `#/hash` 是同文档导航**，不会重新执行 `restore()`；要测登录态恢复必须硬刷新（加 `?t=<时间戳>`）。
 - **`node:http` 拒绝带空格/反斜杠的路径**（`ERR_UNESCAPED_CHARACTERS`），测路径穿越要用裸 socket。
 - **`offsetParent` 对 `position:fixed` 元素是 null**（判断可见性别用它）。
@@ -141,7 +146,42 @@ cd .. && node tools/check-content.mjs
 
 ---
 
-## 七、验收流程（这次一直用的，建议继续）
+## 七、朗读静音 bug（2026-11-30 已修，3 个 commit）
+
+用户报「双击 index.html 点朗读没声音」。**与后端无关**：朗读 100% 在浏览器里由 `speechSynthesis` 合成，`js/speech.js` 没有任何网络请求。
+
+### 根因
+
+1. 这台机器**连不上 Google**（`translate.googleapis.com` 实测 12 秒超时）。
+2. Chrome 会**时有时无**地把一批 `Google ...` **云端**语音塞进 `getVoices()`（`localService=false`）。
+3. 旧 `getEnglishVoices()` 硬性「有 Google 就只留 Google」，于是默认选中云端 Google 语音。
+4. 云端语音要把文字发给 Google 合成 → 连不上 → **永远等不到音频，`speak()` 既不 `start` 也不 `error`**，`speaking` 卡在 `true`。实测 2.5 秒 0 个事件。
+
+对照组：指定本地 `Microsoft Mark` → `start@115ms` → 6 次 `boundary` → `end@2473ms`，正常出声。
+
+结论：**可靠性必须优先于"更自然的音色"**。
+
+### 修改（3 个 commit）
+
+| commit | 内容 |
+|---|---|
+| `5da1eb4` | 本地语音一律排在云端之前（保留云端可选）；`pickVoice()` 顺序=口音匹配本地→任意本地→口音匹配云端→任意；云端语音 1.2s 没 `start` → `cancel` → 拉黑（内存 Set，不写 localStorage）→ 换本地重播一次；`app.js` 不再自动把 `list[0]` 写进 `rte_voice` |
+| `dd5ea12` | 看门狗**只在云端语音上武装**（`isCloudVoice`）。否则本地语音在蓝牙耳机唤醒/机器卡顿时慢过 1.2s 会被自己 cancel 掉 —— 那是新造一个静音 bug |
+| `1f09dc4` | 语音下拉常驻「默认语音（自动）」选项（`value=''`）。去掉自动选中后 `value=''` 对不上任何 option → `selectedIndex=-1` → **下拉显示空白**，且用户没法回到"自动" |
+
+### 验收（`E:\rte-verify\`）
+
+- `accept-slow-local.mjs`（Chrome）14/14：慢启动 1300ms 的本地语音不被 cancel；连读 3 句 `onSentenceStart` 依次 `[0,1,2]`；stop 后无迟到 speak。
+- `accept-cloud-fallback.mjs`（Edge，真实云端语音）13/13：真实云端 `Microsoft William Multilingual Online` 静默 → 1.2s 后换本地 Mark 并 `start`；黑名单只 1 次；云端挂起时 stop 不补播。
+- 真实点击：点 🔊 → 1 次 speak、本地语音、`start`；点句子（`.bubble` 区域）→ 同理；点单词只弹释义、不朗读（设计如此）。
+
+### 遗留的选择（下次可讨论）
+
+云端语音默认被压到本地语音之后，Edge 那些很好听的 `Online (Natural)` 语音需要用户**手动在下拉里选**才会用。要不要"试用一次云端语音，成功就记住"（用看门狗的成功信号做判断）？属于产品取舍，不是 bug。
+
+---
+
+## 八、验收流程（这次一直用的，建议继续）
 
 1. 主 agent 只做规划与验收，**不改代码**；实现交给子 agent，按阶段推进，一阶段一 commit。
 2. 主 agent **独立复验**，不信子 agent 的自测报告：自己写脚本、自己打接口、自己数 DOM。
