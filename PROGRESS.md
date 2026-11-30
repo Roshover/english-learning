@@ -1,7 +1,7 @@
 # 项目进度与交接记录
 
-> 最后更新：2026-11-30（语音方案 v2：修云端语音失效 + 接入有道/百度 + 全局设置）
-> 分支：`backend`　HEAD：`2a8b760`　最近 tag：`stage-docs`
+> 最后更新：2026-11-30（本地全栈冒烟通过；部署路线待用户选择：A 国内 / B 香港 / C PaaS）
+> 分支：`backend`　HEAD：`ed8590c`　最近 tag：`stage-docs`
 > 这份文件是给「下一次继续做」用的：现状、怎么验证、待办、以及必须由用户拍板的决策。
 
 ---
@@ -235,7 +235,80 @@ cd .. && node tools/check-content.mjs
 
 ---
 
-## 九、验收流程（这次一直用的，建议继续）
+## 九、部署（未开始，2026-11-30 停在这里等你决定）
+
+### 9.1 本地全栈已冒烟通过（10/10）
+
+用 `E:\rte-verify\smoke-fullstack.mjs`（数据库副本，不污染真实库）跑完：
+
+`/healthz` ✅ / 分类 3 个 ✅ / 服务端词典 `reservation` 命中 ✅ / 后端托管首页 ✅ / 首页 2 卡 4 tab ✅ / 精学单词 `lastRandomSource = api` ✅ / 注册 201·me 200·收藏 201·登出 204·登出后 401 ✅ / 后端托管下朗读正常 ✅ / 样式表 ✅ / `/server/package.json` → 404 ✅
+
+**结论：本地服务没问题，不需要你再手动验。**
+
+### 9.2 关键结论：这个项目不需要 CORS
+
+`WEB_ROOT = path.resolve(import.meta.dirname, '../..')`
+- dev（`tsx src/index.ts`，`server/src`）→ 仓库根 ✅
+- prod（`node dist/index.js`，`server/dist`）→ 仓库根 ✅
+
+所以**把整个仓库部署到服务器、由后端一起托管前端**，就是同源，**零代码改动、不需要 CORS**。
+只有"前端放 GitHub Pages + 后端放别处"才需要补 CORS + `RTE_API_BASE`，那是额外一轮开发，**不建议作为第一步**。
+
+`import-content.ts` 的 `REPO_ROOT = ../../..` 在 dev/prod 两种布局下也都指向仓库根 —— 部署时必须把整个仓库（含 `data/`）都带上。
+
+### 9.3 各平台可达性实测（本机，2026-11-30）
+
+| 平台 | TCP 443 | 判定 |
+|---|---|---|
+| console.aliyun.com | **24ms** | ✅ |
+| cloud.tencent.com | **37ms** | ✅ |
+| console.huaweicloud.com | 72ms | ✅ |
+| github.com / api.github.com | ~1.1s | ✅ |
+| railway.app | 1185ms | ⚠️ 慢 |
+| fly.io | 1295ms | ⚠️ 慢 |
+| vercel.com / supabase.com | ~3.1s | ⚠️ 慢 |
+| **render.com** | **21317ms 超时** | ❌ **控制台打不开，不可用** |
+| **netlify.com** | **21167ms** | ❌ 极慢，别用 |
+
+网上教程最常推荐的 Render 在这条网络上**不可用**，别再试。
+
+### 9.4 三个选项（等你选）
+
+| | 成本 | 国内访问 | 备案 | 数据持久化 | 上手 |
+|---|---|---|---|---|---|
+| A 国内轻量服务器 | 一年百元上下 | 同城极快 | **绑域名 80/443 要备案（1–3 周）**；`IP:3000` 不用 | ✅ 本地盘 | 中 |
+| **B 香港轻量服务器（我推荐）** | 略贵 | 30–80ms | **不用** | ✅ | 中 |
+| C Railway / Fly.io | 免费/低价 | 慢、有波动 | 不用 | 免费层通常**无持久盘**，数据会丢 | 低 |
+
+推荐 B 的理由：能真练到部署全套（Node 22、进程守护、nginx、持久盘、备份），同时避开备案。
+
+### 9.5 第一步（不用等部署决策，随时可做）
+
+远程仓库**已经配好**，只是 `backend` 分支没推：
+
+```
+origin  https://github.com/Roshover/english-learning.git
+本地 backend（未推）/ main（已推）
+仓库 762 KiB，71 文件，最大文件 server/seed/dict-core.js 1.48MB
+```
+
+```powershell
+cd E:\english_project
+git push -u origin backend
+```
+
+必须**你本人**跑（会弹 GitHub 授权窗口；我用 `GIT_TERMINAL_PROMPT=0` 只读探测也挂住 20 秒，基本确定是凭据管理器的 GUI 在等授权）。
+推上去后 `main` 保持纯静态版不变，部署时选 `backend` 分支。
+
+### 9.6 部署前还需要补的（按平台）
+
+- **A/B 自管服务器**：需要一份逐条命令清单（装 Node 22 → 构建 → `DB_PATH` 指持久盘 → systemd/pm2 守护 → nginx 反代 → 每日备份 → 健康检查）。**尚未编写**。
+- **C PaaS**：需要构建/启动命令 + 环境变量 + "数据会丢"的规避方案。**尚未编写**。
+- 无论哪条：`npm run import` + `npm run import:dict` 要在部署流程里跑一次，否则内容为空。
+
+---
+
+## 十、验收流程（这次一直用的，建议继续）
 
 1. 主 agent 只做规划与验收，**不改代码**；实现交给子 agent，按阶段推进，一阶段一 commit。
 2. 主 agent **独立复验**，不信子 agent 的自测报告：自己写脚本、自己打接口、自己数 DOM。
