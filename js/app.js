@@ -747,10 +747,11 @@
     var voiceSel = el('select', { class: 'ctrl-select', title: t('voice') });
     function fillVoices(list) {
       clear(voiceSel);
-      if (!list || !list.length) {
-        voiceSel.appendChild(el('option', { value: '' }, [pick({ zh: '默认语音', en: 'Default voice' })]));
-        return;
-      }
+      // 「默认语音（自动）」常驻第一项：value='' 表示不记忆具体语音，
+      // 每次由 Speech.pickVoice 按「本地优先」自动挑；用户也能随时选回自动。
+      voiceSel.appendChild(el('option', { value: '' }, [pick({ zh: '默认语音', en: 'Default voice' })]));
+      if (!list || !list.length) return;
+
       var cur = window.Speech.getVoiceName();
       var curStillValid = false;
       list.forEach(function (v) {
@@ -765,6 +766,7 @@
       // 这样 Speech.pickVoice 每次都会按「本地优先」自动挑（避免把云端语音记死）。
       voiceSel.value = curStillValid ? cur : '';
     }
+    fillVoices(null);   // 语音列表还没就绪时也先显示「默认语音」，避免空白下拉
     window.Speech.onVoicesReady(fillVoices);
     voiceSel.addEventListener('change', function () { window.Speech.setVoiceName(voiceSel.value); });
 
