@@ -1,7 +1,7 @@
 # 项目进度与交接记录
 
-> 最后更新：2026-11-30（修完「朗读静音」bug 的当天）
-> 分支：`backend`　HEAD：`1f09dc4`　最近 tag：`stage-docs`
+> 最后更新：2026-11-30（语音方案 v2：修云端语音失效 + 接入有道/百度 + 全局设置）
+> 分支：`backend`　HEAD：`2a8b760`　最近 tag：`stage-docs`
 > 这份文件是给「下一次继续做」用的：现状、怎么验证、待办、以及必须由用户拍板的决策。
 
 ---
@@ -181,7 +181,61 @@ cd .. && node tools/check-content.mjs
 
 ---
 
-## 八、验收流程（这次一直用的，建议继续）
+## 八、语音方案 v2（2026-11-30，2 个 commit）
+
+用户反馈两点：① 在 Edge 里选了「云端」语音**没生效**，永远是同一个声音；② 想要国内免费可用的云端语音，并把语音选择放到全局（读单词也要用）。
+
+### 8.1 修 bug：选了云端却被自己掐掉（`9c0624e`）
+
+根因是**我上一轮设的看门狗阈值**：1200ms < Edge 云端语音冷启动 **2167ms**，所以每次选云端都在 1.2 秒被 cancel 并拉黑。复现输出：
+
+```
+第 1 次：云端 → error:interrupted@1205   ← 看门狗掐的
+        本地 David → start@60            ← 用户实际听到的
+第 2 次：只剩本地 David                  ← 云端已进黑名单
+```
+
+修法：云端宽限 **6000ms**、成功预热过一条后收紧到 **2500ms**；本地语音永不武装；只有真超时才 cancel + 回退 + 发一次 `onFallback`；`setVoiceName()` 会清掉该语音的失效记录（否则"选了没生效"永远存在）；`stop()` 只在真的在播时才 cancel（空闲 cancel 会打回冷启动）。
+
+### 8.2 语音清单（`2a8b760`）
+
+下拉固定 5 项（不可用的不渲染，按机器动态）：
+
+| id | 显示 | 实现 | 实测 |
+|---|---|---|---|
+| `youdao` | 在线 · 有道（单词/短语） | `<audio>` ← `dict.youdao.com/dictvoice`，`type` 跟随口音（US=2 / UK=1） | 40~185ms；**只吃 ≤20 字符且单句**，否则 500 `returned null audio` |
+| `baidu` | 在线 · 百度（整句） | `<audio>` ← `fanyi.baidu.com/gettts` | 短句 ~430ms；300 字符仍 OK；`cache-control: max-age=3600` |
+| `edge-female` | Edge 云端 · 女声 | Web Speech，偏好链 Ava Multilingual → Ava → Aria | 冷 ~1.5-2.2s，热 13~250ms |
+| `edge-male` | Edge 云端 · 男声 | 同上，William Multilingual → William → Guy | 同上 |
+| `local` | 本地系统语音（自动） | Web Speech 本地语音 | 20~70ms，零网络请求 |
+
+- Chrome 只有 3 项可用（`edge-*` 的 `available:false`，UI 不渲染）。
+- **默认仍是 `local`**（用户明确不想依赖网络）。
+- 有道选中但文本是整句 → **主动**改走百度（不等 500）。
+- 两个接口都**没有 CORS 头**，所以只能用 `<audio>`，不能 `fetch`。
+- 语音列表本身会随会话变化（实测某次 Edge 会话里 Ava/William 根本不在列表），所以偏好链 + 缓存 voice 对象是必须的，不能写死一条。
+
+### 8.3 全局设置
+
+头部新增 ⚙️ `#settingsBtn`（`.header-actions` 里），任意页面可开 `#settingsPanel`，含语音 / 语速 / 口音 + 回退提示。场景页原来那排 inline 的语音、语速控件已移除（避免两处状态不同步）。
+
+### 8.4 验收（`E:\rte-verify\`）
+
+- `accept-v2-chrome.mjs` 24 项：有道 URL 的 `type` 跟随口音、整句自动转百度、百度语速映射 `spd`、stop 后 `paused=true`、双域名拦截后回退本地且只提示 1 次、`#/words` 改语音全局生效、单个 `<audio>` 复用、连读 seq `[0,1,2]`、基线不变。其中 1 项是我选择器误判（场景页那个 select 其实是隐藏设置面板里的），已用 `probe-scene-select.mjs` 证明场景页 `visible:false`、选项数 0。
+- `accept-v2-edge.mjs` 6 项：5 项可用、云端女/男声各自生效且不是同一条、无回退、热态 <300ms。
+- `accept-autoplay.mjs` 5 项（**不加** `--autoplay-policy=no-user-gesture-required`）：无手势时 `play()` 抛 `NotAllowedError` 但代码优雅收尾不卡死；真实点击后正常；连读第 2/3 句无新手势**也没被拦**（sticky activation）。
+
+> 教训：验收带 `--autoplay-policy=no-user-gesture-required` 会把真实限制整个屏蔽掉，等于没验。音频相关的验收必须用默认策略。
+
+### 8.5 已知取舍
+
+- 有道/百度是**非官方内部接口**（无 SLA、可能限流/改路径），个人/小规模没问题，正式服务多人应换成正规云 TTS（要 key + 实名 + 后端代理）。
+- 朗读文本会发给第三方。
+- 走"自己调微软神经语音端点"（`speech.platform.bing.com` 的 readaloud 通道）已**不可行**：实测返回非 101（微软加了 DRM token 校验），且违反 ToS，不要尝试。
+
+---
+
+## 九、验收流程（这次一直用的，建议继续）
 
 1. 主 agent 只做规划与验收，**不改代码**；实现交给子 agent，按阶段推进，一阶段一 commit。
 2. 主 agent **独立复验**，不信子 agent 的自测报告：自己写脚本、自己打接口、自己数 DOM。
