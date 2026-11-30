@@ -28,10 +28,28 @@
 
   // 本次页面会话内“出不了声”的语音名（内存 blacklist，不写 localStorage）
   var failedVoices = {};
+  // 成功 start 过的云端语音：预热后收紧宽限（冷启动可能 2s 以上，之后通常 15~65ms）
+  var warmedVoices = {};
   // 当前挂起的「有没有收到 start」看门狗定时器
   var watchdogTimer = null;
-  // 超过这个时间还没收到 start，就判定这条语音出不了声（云端语音没网时就是这样）
-  var FAIL_TIMEOUT_MS = 1200;
+  // 云端语音冷启动宽限：覆盖 Edge Online 自然语音 ~2.1s 的首次合成
+  var CLOUD_COLD_GRACE_MS = 6000;
+  // 云端语音预热后的宽限（实测后续 start 只需 15~65ms，2500ms 足够）
+  var CLOUD_WARM_GRACE_MS = 2500;
+
+  // 回退提示订阅者（UI 用来显示「X 连不上，已临时改用本地」）
+  var fallbackCbs = [];
+
+  function emitFallback(info) {
+    fallbackCbs.forEach(function (cb) { try { cb(info); } catch (e) {} });
+    try {
+      window.dispatchEvent(new CustomEvent('rte:speech-fallback', { detail: info }));
+    } catch (e) {}
+  }
+
+  function onFallback(cb) {
+    fallbackCbs.push(cb);
+  }
 
   var voicesReadyCbs = [];
 
@@ -151,7 +169,9 @@
 
   /**
    * 朗读一段文本。只有**云端语音**才挂「是否收到 start」看门狗：
-   *   1200ms 内没收到 start → 判定这条语音出不了声 → 记黑名单 → 换成最佳本地语音重播一次。
+   *   冷启动宽限 6s（覆盖 Edge Online 自然语音 ~2.1s 的首次合成），
+   *   成功 start 过之后收紧到 2.5s；宽限内没 start 才判定“出不了声”，
+   *   记黑名单 → cancel → 换最佳本地语音重播一次，并发出回退提示。
    * 本地语音完全不武装：蓝牙耳机唤醒音频流、系统首次合成都可能让 start 慢于阈值，
    * 一旦被看门狗 cancel 就会变成“静音”，这正是要避免的。
    * 重试的 utterance 仍然受 stop() 的代次保护。
@@ -184,11 +204,13 @@
       if (isCloudVoice(voice)) {
         failedVoices[voice.name] = true;
       }
+      // 只有真超时/真报错才 cancel；宽限期内绝不打断正在等待的云端语音
       try { synth.cancel(); } catch (e) {}
 
       if (allowRetry && isCloudVoice(voice)) {
         var fallback = bestLocalVoice();
         if (fallback && fallback.name !== voice.name) {
+          emitFallback({ from: voice.name, to: fallback.name, reason: 'timeout' });
           abandoned = true;
           disarm();
           startUtterance(myGen, text, fallback, handlers, false);
@@ -196,7 +218,8 @@
         }
       }
 
-      // 没有可回退的语音：按结束处理，别让上层（逐句连读/单句循环）卡死
+      // 没有可回退的语音：也发一次提示，然后按结束处理，别让上层卡死
+      if (isCloudVoice(voice)) emitFallback({ from: voice.name, to: null, reason: 'timeout' });
       finish();
     }
 
@@ -204,6 +227,8 @@
       if (myGen !== stopGen || abandoned) return;
       started = true;
       disarm();
+      // 成功出声一次即视为预热，之后的云端语音用更短的宽限
+      if (isCloudVoice(voice)) warmedVoices[voice.name] = true;
       if (handlers && handlers.onStart) handlers.onStart();
     };
 
@@ -224,12 +249,13 @@
 
     // 关键：本地语音不挂看门狗（慢启动也不能被自己 cancel 掉）
     if (isCloudVoice(voice)) {
+      var grace = warmedVoices[voice.name] ? CLOUD_WARM_GRACE_MS : CLOUD_COLD_GRACE_MS;
       timer = setTimeout(function () {
         if (watchdogTimer === timer) watchdogTimer = null;
         timer = null;
         if (myGen !== stopGen || abandoned || started) return;
         fallbackOrFinish();
-      }, FAIL_TIMEOUT_MS);
+      }, grace);
       watchdogTimer = timer;
     }
 
@@ -242,8 +268,8 @@
     if (!supported || !text) { if (onEnd) onEnd(); return; }
     stop();                 // 会让 stopGen 自增
     var myGen = stopGen;
-    // Safari 有时需要先 resume
-    try { synth.resume(); } catch (e) {}
+    // Safari 有时需要先 resume；只在真的暂停时调用，避免给 Edge 云端语音增加额外延迟
+    try { if (synth.paused) synth.resume(); } catch (e) {}
 
     startUtterance(
       myGen,
@@ -291,12 +317,21 @@
     state.playingAll = false;
     stopGen++;          // 让所有待触发的 onEnd 回调失效
     clearWatchdog();    // 清掉可能挂起的“看门狗”，避免退出页面后又被重播
-    synth.cancel();
+    // 只在真的有声音/排队时才 cancel：空闲时 cancel 会把 Edge 云端语音的预热状态
+    // 打回冷启动（实测下一句 start 会从 ~20ms 变成 ~250ms）。
+    try {
+      if (synth.speaking || synth.pending) synth.cancel();
+    } catch (e) {}
   }
 
   function setRate(r) { state.rate = r; localStorage.setItem(LS_RATE, String(r)); }
   function setAccent(a) { state.accent = (a === 'UK') ? 'UK' : 'US'; localStorage.setItem(LS_ACCENT, state.accent); }
-  function setVoiceName(name) { state.voiceName = name || ''; localStorage.setItem(LS_VOICE, state.voiceName); }
+  function setVoiceName(name) {
+    state.voiceName = name || '';
+    // 用户重新显式选中同一条语音：清掉“失效”记录，允许再次尝试
+    if (state.voiceName) delete failedVoices[state.voiceName];
+    localStorage.setItem(LS_VOICE, state.voiceName);
+  }
   function getRate() { return state.rate; }
   function getAccent() { return state.accent; }
   function getVoiceName() { return state.voiceName; }
@@ -318,6 +353,7 @@
     getVoiceName: getVoiceName,
     getEnglishVoices: getEnglishVoices,
     onVoicesReady: onVoicesReady,
+    onFallback: onFallback,
     isSupported: isSupported
   };
 })();
