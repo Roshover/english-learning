@@ -754,13 +754,16 @@
       var cur = window.Speech.getVoiceName();
       var curStillValid = false;
       list.forEach(function (v) {
-        var label = v.name.replace(/ - .*/, '').replace(/^Google /, '') + ' · ' + v.lang;
+        var local = v.localService === true;
+        var label = v.name + (v.lang ? ' · ' + v.lang : '') +
+          ' · ' + pick({ zh: local ? '本地' : '云端', en: local ? 'Local' : 'Cloud' });
         var opt = el('option', { value: v.name }, [label]);
         if (v.name === cur) { opt.selected = true; curStillValid = true; }
         voiceSel.appendChild(opt);
       });
-      // 没选过、或之前选的已被过滤掉：默认选第一（最自然的）
-      if ((!cur || !curStillValid) && list[0]) { window.Speech.setVoiceName(list[0].name); voiceSel.value = list[0].name; }
+      // 没选过、或之前存的语音已不存在：停在「默认语音」，不自动写入 localStorage。
+      // 这样 Speech.pickVoice 每次都会按「本地优先」自动挑（避免把云端语音记死）。
+      voiceSel.value = curStillValid ? cur : '';
     }
     window.Speech.onVoicesReady(fillVoices);
     voiceSel.addEventListener('change', function () { window.Speech.setVoiceName(voiceSel.value); });

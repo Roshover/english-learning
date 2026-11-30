@@ -26,6 +26,13 @@
   };
   var stopGen = 0; // 每次 stop() 自增，用于让“已作废”的朗读回调失效（避免单句循环停不下来）
 
+  // 本次页面会话内“出不了声”的语音名（内存 blacklist，不写 localStorage）
+  var failedVoices = {};
+  // 当前挂起的「有没有收到 start」看门狗定时器
+  var watchdogTimer = null;
+  // 超过这个时间还没收到 start，就判定这条语音出不了声（云端语音没网时就是这样）
+  var FAIL_TIMEOUT_MS = 1200;
+
   var voicesReadyCbs = [];
 
   function loadVoices() {
@@ -63,15 +70,18 @@
     return score;
   }
 
-  /** 返回排序后的英语语音列表（自然的排前面）
-   *  优先只保留 Google 语音；若系统里没有 Google 语音（如 Safari），
-   *  则回退到全部英语语音，保证功能可用。 */
+  function isLocalVoice(v) {
+    return !!v && v.localService === true;
+  }
+
+  /** 返回排序后的英语语音列表：**本地语音一律排在云端语音之前**。
+   *  原因：云端语音（尤其 Google）要把文本发给服务器合成，网络受限时会“静默不出声”；
+   *  可靠性优先于音色自然度。同一档内仍按自然度降序、再按名字。 */
   function getEnglishVoices() {
-    var googles = state.voices.filter(function (v) {
-      return /google/i.test(v.name || '');
-    });
-    var list = (googles.length ? googles : state.voices).slice();
+    var list = state.voices.slice();
     list.sort(function (a, b) {
+      var localDiff = (isLocalVoice(b) ? 1 : 0) - (isLocalVoice(a) ? 1 : 0);
+      if (localDiff !== 0) return localDiff;
       var d = naturalScore(b) - naturalScore(a);
       if (d !== 0) return d;
       return (a.name || '').localeCompare(b.name || '');
@@ -79,31 +89,141 @@
     return list;
   }
 
-  /** 挑选实际使用的语音：优先用户选的，其次按口音+自然度 */
+  /** 挑选实际使用的语音：优先用户选的（且本次会话没坏过），其次本地优先 + 口音偏好。 */
   function pickVoice() {
     if (!state.voices.length) loadVoices();
+
     if (state.voiceName) {
       var chosen = state.voices.filter(function (v) { return v.name === state.voiceName; })[0];
-      if (chosen) return chosen;
+      // 本次会话里已被判定“出不了声”的语音不再使用（用户仍可在下拉里重新选）
+      if (chosen && !failedVoices[chosen.name]) return chosen;
     }
+
+    var ordered = getEnglishVoices(); // 本地优先
     var wantUK = state.accent === 'UK';
     var pref = wantUK ? 'en-gb' : 'en-us';
-    var byAccent = state.voices.filter(function (v) {
+    var byAccent = ordered.filter(function (v) {
       return v.lang && v.lang.toLowerCase().indexOf(pref) === 0;
     });
-    var pool = byAccent.length ? byAccent : state.voices;
-    pool = pool.slice().sort(function (a, b) { return naturalScore(b) - naturalScore(a); });
-    return pool[0] || null;
+
+    // 口音匹配的本地语音 → 任意本地语音 → 口音匹配的云端语音 → 任意
+    var localAccent = byAccent.filter(isLocalVoice)[0];
+    if (localAccent) return localAccent;
+    var localAny = ordered.filter(isLocalVoice)[0];
+    if (localAny) return localAny;
+    return byAccent[0] || ordered[0] || null;
   }
 
-  function makeUtterance(text) {
+  /** 用指定语音构造 utterance；voice 为空时退回语言标签。 */
+  function buildUtterance(text, voice) {
     var u = new SpeechSynthesisUtterance(text);
     u.rate = state.rate;
     u.pitch = 1;
-    var v = pickVoice();
-    if (v) { u.voice = v; u.lang = v.lang; }
-    else { u.lang = state.accent === 'UK' ? 'en-GB' : 'en-US'; }
+    if (voice) {
+      u.voice = voice;
+      u.lang = voice.lang;
+    } else {
+      u.lang = state.accent === 'UK' ? 'en-GB' : 'en-US';
+    }
     return u;
+  }
+
+  /** 本次会话里剩下的最佳本地语音；没有则返回 null。 */
+  function bestLocalVoice() {
+    var list = getEnglishVoices();
+    for (var i = 0; i < list.length; i++) {
+      if (isLocalVoice(list[i])) return list[i];
+    }
+    return null;
+  }
+
+  function clearWatchdog() {
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  }
+
+  /**
+   * 朗读一段文本，并挂「是否收到 start」看门狗：
+   *   1200ms 内没收到 start → 判定这条语音出不了声 → 记黑名单 → 换成最佳本地语音重播一次。
+   * 只重试一次，避免无限循环；重试的 utterance 仍然受 stop() 的代次保护。
+   */
+  function startUtterance(myGen, text, voice, handlers, allowRetry) {
+    var u = buildUtterance(text, voice);
+    var started = false;
+    var abandoned = false;
+    var timer = null;
+
+    function disarm() {
+      if (timer) {
+        clearTimeout(timer);
+        if (watchdogTimer === timer) watchdogTimer = null;
+        timer = null;
+      }
+    }
+
+    function finish() {
+      if (abandoned) return;
+      abandoned = true;
+      disarm();
+      if (handlers && handlers.onEnd) handlers.onEnd();
+    }
+
+    function fallbackOrFinish() {
+      if (abandoned || started || myGen !== stopGen) return;
+
+      // 云端语音没出声：记进本次会话黑名单，换本地语音重播一次
+      if (voice && !isLocalVoice(voice)) {
+        failedVoices[voice.name] = true;
+      }
+      try { synth.cancel(); } catch (e) {}
+
+      if (allowRetry && voice && !isLocalVoice(voice)) {
+        var fallback = bestLocalVoice();
+        if (fallback && fallback.name !== voice.name) {
+          abandoned = true;
+          disarm();
+          startUtterance(myGen, text, fallback, handlers, false);
+          return;
+        }
+      }
+
+      // 没有可回退的语音：按结束处理，别让上层（逐句连读/单句循环）卡死
+      finish();
+    }
+
+    u.onstart = function () {
+      if (myGen !== stopGen || abandoned) return;
+      started = true;
+      disarm();
+      if (handlers && handlers.onStart) handlers.onStart();
+    };
+
+    u.onend = function () {
+      if (myGen !== stopGen || abandoned) return;
+      finish();
+    };
+
+    u.onerror = function () {
+      if (myGen !== stopGen || abandoned) return;
+      if (started) {
+        finish();
+        return;
+      }
+      // 还没 start 就报错，按“出不了声”处理
+      fallbackOrFinish();
+    };
+
+    timer = setTimeout(function () {
+      timer = null;
+      watchdogTimer = null;
+      if (myGen !== stopGen || abandoned || started) return;
+      fallbackOrFinish();
+    }, FAIL_TIMEOUT_MS);
+    watchdogTimer = timer;
+
+    synth.speak(u);
   }
 
   /** 朗读单段文本；onEnd 在朗读结束（或出错）时回调，用于单句循环。
@@ -114,32 +234,45 @@
     var myGen = stopGen;
     // Safari 有时需要先 resume
     try { synth.resume(); } catch (e) {}
-    var u = makeUtterance(text);
-    if (onEnd) {
-      u.onend = function () { if (myGen === stopGen) onEnd(); };
-      u.onerror = function () { if (myGen === stopGen) onEnd(); };
-    }
-    synth.speak(u);
+
+    startUtterance(
+      myGen,
+      text,
+      pickVoice(),
+      {
+        onEnd: function () { if (myGen === stopGen && onEnd) onEnd(); }
+      },
+      true
+    );
   }
 
   function speakSequence(sentences, onSentenceStart, onAllDone) {
     if (!supported || !sentences || !sentences.length) return;
     stop();
+    var myGen = stopGen;
     state.playingAll = true;
     var i = 0;
+
     function next() {
+      if (myGen !== stopGen) return; // 已被 stop() 作废，不再推进
       if (!state.playingAll || i >= sentences.length) {
         state.playingAll = false;
         if (onAllDone) onAllDone();
         return;
       }
       var idx = i;
-      var u = makeUtterance(sentences[idx]);
-      u.onstart = function () { if (onSentenceStart) onSentenceStart(idx); };
-      u.onend = function () { i++; next(); };
-      u.onerror = function () { i++; next(); };
-      synth.speak(u);
+      startUtterance(
+        myGen,
+        sentences[idx],
+        pickVoice(),
+        {
+          onStart: function () { if (myGen === stopGen && onSentenceStart) onSentenceStart(idx); },
+          onEnd: function () { if (myGen !== stopGen) return; i++; next(); }
+        },
+        true
+      );
     }
+
     next();
   }
 
@@ -147,6 +280,7 @@
     if (!supported) return;
     state.playingAll = false;
     stopGen++;          // 让所有待触发的 onEnd 回调失效
+    clearWatchdog();    // 清掉可能挂起的“看门狗”，避免退出页面后又被重播
     synth.cancel();
   }
 
