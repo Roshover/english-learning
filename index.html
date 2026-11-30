@@ -32,6 +32,7 @@
         <button id="langToggle" class="btn-ghost" title="切换语言 / Switch language">
           <span data-i18n="langToggle">EN</span>
         </button>
+        <button id="settingsBtn" class="btn-ghost settings-btn" type="button" title="设置 / Settings">⚙️</button>
         <button id="authBtn" class="btn-ghost auth-btn" type="button" title="登录 / 注册">登录</button>
       </div>
     </div>
@@ -70,6 +71,31 @@
         <button id="authSwitchMode" class="auth-switch" type="button">没有账号？去注册</button>
         <button id="authLogout" class="auth-logout hidden" type="button">退出登录</button>
       </form>
+    </div>
+  </div>
+
+  <!-- 全局设置：语音 / 语速 / 口音（任何页面可用，由 js/app.js 驱动） -->
+  <div id="settingsPanel" class="auth-panel hidden" aria-hidden="true">
+    <div class="auth-card settings-card" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <button id="settingsClose" class="auth-close" type="button" title="关闭">×</button>
+      <h2 id="settingsTitle" class="auth-title">设置</h2>
+      <label class="settings-field">
+        <span data-i18n="voice">语音</span>
+        <select id="settingsVoice" class="ctrl-select"></select>
+      </label>
+      <label class="settings-field">
+        <span data-i18n="speed">语速</span>
+        <span class="settings-rate">
+          <input id="settingsRate" type="range" min="0.5" max="1.2" step="0.05" class="ctrl-range" />
+          <span id="settingsRateVal" class="ctrl-val"></span>
+        </span>
+      </label>
+      <label class="settings-field">
+        <span id="settingsAccentLabel">口音</span>
+        <button id="settingsAccent" class="ctrl-btn" type="button">US</button>
+      </label>
+      <p id="settingsHint" class="settings-hint hidden" role="status"></p>
+      <p id="settingsEmpty" class="settings-hint hidden" role="status"></p>
     </div>
   </div>
 

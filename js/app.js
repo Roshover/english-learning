@@ -743,55 +743,11 @@
       if (loopOne && !singlePlaying) playCurrent();   // 打开时立即开始循环当前句
     });
 
-    // ---- 语音选择器 ----
-    var voiceSel = el('select', { class: 'ctrl-select', title: t('voice') });
-    function fillVoices(list) {
-      clear(voiceSel);
-      // 「默认语音（自动）」常驻第一项：value='' 表示不记忆具体语音，
-      // 每次由 Speech.pickVoice 按「本地优先」自动挑；用户也能随时选回自动。
-      voiceSel.appendChild(el('option', { value: '' }, [pick({ zh: '默认语音', en: 'Default voice' })]));
-      if (!list || !list.length) return;
-
-      var cur = window.Speech.getVoiceName();
-      var curStillValid = false;
-      list.forEach(function (v) {
-        var local = v.localService === true;
-        var label = v.name + (v.lang ? ' · ' + v.lang : '') +
-          ' · ' + pick({ zh: local ? '本地' : '云端', en: local ? 'Local' : 'Cloud' });
-        var opt = el('option', { value: v.name }, [label]);
-        if (v.name === cur) { opt.selected = true; curStillValid = true; }
-        voiceSel.appendChild(opt);
-      });
-      // 没选过、或之前存的语音已不存在：停在「默认语音」，不自动写入 localStorage。
-      // 这样 Speech.pickVoice 每次都会按「本地优先」自动挑（避免把云端语音记死）。
-      voiceSel.value = curStillValid ? cur : '';
-    }
-    fillVoices(null);   // 语音列表还没就绪时也先显示「默认语音」，避免空白下拉
-    window.Speech.onVoicesReady(fillVoices);
-    voiceSel.addEventListener('change', function () { window.Speech.setVoiceName(voiceSel.value); });
-
-    // ---- 语速 ----
-    var rateVal = el('span', { class: 'ctrl-val' }, [window.Speech.getRate().toFixed(2) + 'x']);
-    var rate = el('input', { type: 'range', min: '0.5', max: '1.2', step: '0.05',
-      value: String(window.Speech.getRate()), class: 'ctrl-range' });
-    rate.addEventListener('input', function () {
-      window.Speech.setRate(parseFloat(rate.value));
-      rateVal.textContent = parseFloat(rate.value).toFixed(2) + 'x';
-    });
-
     var node = el('div', { class: 'controls' }, [
       el('div', { class: 'ctrl-row' }, [playAllBtn, transBtn]),
       el('div', { class: 'ctrl-row secondary' }, [
         el('span', { class: 'ctrl-label' }, ['🎧 ' + t('practice')]),
         prevBtn, playLineBtn, nextBtn, loopBtn
-      ]),
-      el('div', { class: 'ctrl-row secondary' }, [
-        el('div', { class: 'ctrl-group grow' }, [
-          el('span', { class: 'ctrl-label' }, ['🎙 ' + t('voice')]), voiceSel
-        ]),
-        el('div', { class: 'ctrl-group' }, [
-          el('span', { class: 'ctrl-label' }, [t('speed')]), rate, rateVal
-        ])
       ])
     ]);
 
@@ -1281,6 +1237,127 @@
   window.WordBook.onChange(updateReviewCount);
   window.Notes.onChange(updateReviewCount);
   updateReviewCount();
+
+  // ---------- 全局设置：语音 / 语速 / 口音（任何页面可用） ----------
+  var settingsHintTimer = null;
+
+  function settingsEl(id) {
+    return document.getElementById(id);
+  }
+
+  function voiceOptionText(o) {
+    var text = pick({ zh: o.zh, en: o.en });
+    if (!o.available) text += pick({ zh: '（不可用）', en: ' (unavailable)' });
+    return text;
+  }
+
+  function renderSettings() {
+    var sel = settingsEl('settingsVoice');
+    if (!sel) return;
+    var opts = window.Speech.getVoiceOptions();
+    clear(sel);
+    var cur = window.Speech.getVoiceName();
+    var curValid = false;
+    opts.forEach(function (o) {
+      // 本地语音永远保留（不可用时置灰 + 提示）；其它不可用项直接不显示
+      if (!o.available && o.id !== 'local') return;
+      var optEl = el('option', { value: o.id }, [voiceOptionText(o)]);
+      if (!o.available) optEl.disabled = true;
+      if (o.id === cur) { optEl.selected = true; curValid = true; }
+      sel.appendChild(optEl);
+    });
+    if (!curValid) {
+      sel.value = 'local';
+      window.Speech.setVoiceName('local');
+    }
+    var hasLocal = opts.some(function (o) { return o.id === 'local' && o.available; });
+    var empty = settingsEl('settingsEmpty');
+    if (empty) {
+      empty.classList.toggle('hidden', hasLocal);
+      empty.textContent = pick({
+        zh: '这台设备没有可用的本地语音，断网时可能无法朗读。',
+        en: 'No local system voice on this device; offline playback may be unavailable.',
+      });
+    }
+    var rate = settingsEl('settingsRate');
+    var rateVal = settingsEl('settingsRateVal');
+    if (rate) {
+      rate.value = String(window.Speech.getRate());
+      if (rateVal) rateVal.textContent = window.Speech.getRate().toFixed(2) + 'x';
+    }
+    var accent = settingsEl('settingsAccent');
+    if (accent) accent.textContent = window.Speech.getAccent();
+  }
+
+  function openSettings() {
+    var panel = settingsEl('settingsPanel');
+    if (!panel) return;
+    renderSettings();
+    panel.classList.remove('hidden');
+    panel.setAttribute('aria-hidden', 'false');
+  }
+
+  function closeSettings() {
+    var panel = settingsEl('settingsPanel');
+    if (!panel) return;
+    panel.classList.add('hidden');
+    panel.setAttribute('aria-hidden', 'true');
+  }
+
+  var settingsBtn = settingsEl('settingsBtn');
+  if (settingsBtn) settingsBtn.addEventListener('click', openSettings);
+  var settingsClose = settingsEl('settingsClose');
+  if (settingsClose) settingsClose.addEventListener('click', closeSettings);
+  var settingsPanelEl = settingsEl('settingsPanel');
+  if (settingsPanelEl) {
+    settingsPanelEl.addEventListener('click', function (event) {
+      if (event.target === settingsPanelEl) closeSettings();
+    });
+  }
+  var settingsVoice = settingsEl('settingsVoice');
+  if (settingsVoice) {
+    settingsVoice.addEventListener('change', function () {
+      window.Speech.setVoiceName(settingsVoice.value);
+    });
+  }
+  var settingsRate = settingsEl('settingsRate');
+  if (settingsRate) {
+    settingsRate.addEventListener('input', function () {
+      window.Speech.setRate(parseFloat(settingsRate.value));
+      var rateVal = settingsEl('settingsRateVal');
+      if (rateVal) rateVal.textContent = parseFloat(settingsRate.value).toFixed(2) + 'x';
+    });
+  }
+  var settingsAccent = settingsEl('settingsAccent');
+  if (settingsAccent) {
+    settingsAccent.addEventListener('click', function () {
+      window.Speech.setAccent(window.Speech.getAccent() === 'UK' ? 'US' : 'UK');
+      renderSettings();
+    });
+  }
+
+  window.Speech.onFallback(function (info) {
+    var hint = settingsEl('settingsHint');
+    if (!hint) return;
+    hint.textContent = pick({ zh: info.labelZh, en: info.labelEn });
+    hint.classList.remove('hidden');
+    if (settingsHintTimer) clearTimeout(settingsHintTimer);
+    settingsHintTimer = setTimeout(function () { hint.classList.add('hidden'); }, 8000);
+  });
+
+  window.Speech.onVoicesReady(function () {
+    var panel = settingsEl('settingsPanel');
+    if (panel && !panel.classList.contains('hidden')) renderSettings();
+  });
+  if (window.I18N && typeof window.I18N.onChange === 'function') {
+    window.I18N.onChange(function () {
+      var panel = settingsEl('settingsPanel');
+      if (panel && !panel.classList.contains('hidden')) renderSettings();
+    });
+  }
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') closeSettings();
+  });
 
   // 生词变化（包括后端失败后的回滚）时，同步当前打开单词卡上的星标
   window.WordBook.onChange(function () {

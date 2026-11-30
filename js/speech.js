@@ -1,44 +1,67 @@
 /**
- * speech.js — 基于浏览器原生 Web Speech API 的朗读封装
- * 免费、无需 API key。核心：尽量挑选“自然/神经网络”语音，让声音更接近真人。
+ * speech.js — 朗读封装（Web Speech + 在线音频）
  *
- * 想要更像真人的声音（Mac）：
- *   系统设置 → 辅助功能 → 朗读内容 → 系统语音 → 管理语音…
- *   下载英语的「增强 / 高级 (Enhanced / Premium)」版本，例如 Ava、Zoe、Samantha、Evan。
- *   下载后刷新本页面，在“语音”下拉里即可选到。
+ * 5 种朗读方式（下拉里按可用性展示）：
+ *   youdao      在线 · 有道（单词/短语；<audio> 播放，无 CORS 限制）
+ *   baidu       在线 · 百度（整句/中文；<audio> 播放）
+ *   edge-female Edge 云端 · 女声（Web Speech，需 Edge）
+ *   edge-male   Edge 云端 · 男声（Web Speech，需 Edge）
+ *   local       本地系统语音（自动挑，断网兜底）
+ *
+ * 设计要点：
+ *   - 本地语音永不武装看门狗（慢启动不能被 cancel）；
+ *   - 云端语音冷启动宽限 6s、预热后 2.5s，只有真超时才回退本地并发提示；
+ *   - 在线音频 8s 内没 canplay / error → 有道→百度→本地（提示只在最终回退本地时发一次）；
+ *   - 只复用一个 <audio>，stop() 立刻静音且不会补播。
  */
 (function () {
   'use strict';
 
   var synth = window.speechSynthesis;
   var supported = !!synth && typeof window.SpeechSynthesisUtterance === 'function';
+  var audioSupported = typeof window.Audio === 'function';
+  var anySupported = supported || audioSupported;
 
   var LS_VOICE = 'rte_voice';
   var LS_RATE = 'rte_rate';
   var LS_ACCENT = 'rte_accent';
 
+  var VOICE_OPTIONS = [
+    { id: 'youdao', zh: '在线 · 有道（单词/短语）', en: 'Online · Youdao (words)' },
+    { id: 'baidu', zh: '在线 · 百度（整句）', en: 'Online · Baidu (sentences)' },
+    { id: 'edge-female', zh: 'Edge 云端 · 女声', en: 'Edge cloud · female' },
+    { id: 'edge-male', zh: 'Edge 云端 · 男声', en: 'Edge cloud · male' },
+    { id: 'local', zh: '本地系统语音（自动）', en: 'Local system voice (auto)' }
+  ];
+  var VOICE_IDS = VOICE_OPTIONS.map(function (o) { return o.id; });
+  var DEFAULT_VOICE = 'local';
+
+  // Edge 自然语音优先挑启动快的 Multilingual（Aria/Guy 在某些机器上每句要 ~200ms）
+  var FEMALE_PREFS = ['Ava Multilingual', 'Ava', 'Aria'];
+  var MALE_PREFS = ['William Multilingual', 'William', 'Guy'];
+
+  function normalizeVoiceId(raw) {
+    return VOICE_IDS.indexOf(raw) >= 0 ? raw : DEFAULT_VOICE; // 旧值（Web Speech 名称）→ 默认
+  }
+
   var state = {
     rate: parseFloat(localStorage.getItem(LS_RATE)) || 0.95,
     accent: localStorage.getItem(LS_ACCENT) || 'US',
-    voiceName: localStorage.getItem(LS_VOICE) || '',
+    voiceId: normalizeVoiceId(localStorage.getItem(LS_VOICE)),
     voices: [],
     playingAll: false
   };
-  var stopGen = 0; // 每次 stop() 自增，用于让“已作废”的朗读回调失效（避免单句循环停不下来）
+  var stopGen = 0; // 每次 stop() 自增，让作废的朗读回调失效
 
-  // 本次页面会话内“出不了声”的语音名（内存 blacklist，不写 localStorage）
-  var failedVoices = {};
-  // 成功 start 过的云端语音：预热后收紧宽限（冷启动可能 2s 以上，之后通常 15~65ms）
-  var warmedVoices = {};
-  // 当前挂起的「有没有收到 start」看门狗定时器
+  var failedVoices = {}; // 本次会话内“出不了声”的云端语音名
+  var warmedVoices = {}; // 成功 start 过的云端语音：预热后收紧宽限
   var watchdogTimer = null;
-  // 云端语音冷启动宽限：覆盖 Edge Online 自然语音 ~2.1s 的首次合成
   var CLOUD_COLD_GRACE_MS = 6000;
-  // 云端语音预热后的宽限（实测后续 start 只需 15~65ms，2500ms 足够）
   var CLOUD_WARM_GRACE_MS = 2500;
+  var AUDIO_TIMEOUT_MS = 8000;
 
-  // 回退提示订阅者（UI 用来显示「X 连不上，已临时改用本地」）
   var fallbackCbs = [];
+  var voicesReadyCbs = [];
 
   function emitFallback(info) {
     fallbackCbs.forEach(function (cb) { try { cb(info); } catch (e) {} });
@@ -51,12 +74,31 @@
     fallbackCbs.push(cb);
   }
 
-  var voicesReadyCbs = [];
+  function optionLabel(id) {
+    for (var i = 0; i < VOICE_OPTIONS.length; i++) {
+      if (VOICE_OPTIONS[i].id === id) return VOICE_OPTIONS[i];
+    }
+    return { id: id, zh: id, en: id };
+  }
+
+  function fallbackInfo(fromId, toId, reason) {
+    var f = optionLabel(fromId);
+    var t = optionLabel(toId);
+    return {
+      fromId: fromId,
+      toId: toId,
+      from: f.zh,
+      to: t.zh,
+      reason: reason || 'timeout',
+      labelZh: '「' + f.zh + '」连不上，已临时改用「' + t.zh + '」',
+      labelEn: '“' + f.en + '” is unreachable; using “' + t.en + '” for now'
+    };
+  }
 
   function loadVoices() {
     if (!supported) return;
     state.voices = (synth.getVoices() || []).filter(function (v) {
-      return v.lang && v.lang.toLowerCase().indexOf('en') === 0; // 只保留英语语音
+      return v.lang && v.lang.toLowerCase().indexOf('en') === 0;
     });
     if (state.voices.length) {
       voicesReadyCbs.forEach(function (cb) { cb(getEnglishVoices()); });
@@ -68,23 +110,20 @@
     if (typeof synth.onvoiceschanged !== 'undefined') {
       synth.onvoiceschanged = loadVoices;
     }
-    // 有些浏览器首帧拿不到，延迟再试
     setTimeout(loadVoices, 250);
     setTimeout(loadVoices, 1000);
   }
 
-  // 给一个“自然度”评分，用于排序：数字越大越优先
   function naturalScore(v) {
     var n = (v.name || '').toLowerCase();
     var score = 0;
-    if (/natural|neural/.test(n)) score += 100;      // Microsoft Natural / Neural
-    if (/premium|enhanced/.test(n)) score += 90;      // Apple 高级/增强
-    if (/online/.test(n)) score += 60;                // 云端音
-    if (/google/.test(n)) score += 55;                // Google 语音较自然
+    if (/natural|neural/.test(n)) score += 100;
+    if (/premium|enhanced/.test(n)) score += 90;
+    if (/online/.test(n)) score += 60;
+    if (/google/.test(n)) score += 55;
     if (/siri/.test(n)) score += 50;
-    // 常见较自然的 Apple 声音
     if (/ava|zoe|samantha|allison|evan|serena|daniel|kate|stephanie/.test(n)) score += 30;
-    if (v.localService === false) score += 10;        // 云端通常更自然
+    if (v.localService === false) score += 10;
     return score;
   }
 
@@ -92,9 +131,10 @@
     return !!v && v.localService === true;
   }
 
-  /** 返回排序后的英语语音列表：**本地语音一律排在云端语音之前**。
-   *  原因：云端语音（尤其 Google）要把文本发给服务器合成，网络受限时会“静默不出声”；
-   *  可靠性优先于音色自然度。同一档内仍按自然度降序、再按名字。 */
+  function isCloudVoice(v) {
+    return !!v && v.localService === false;
+  }
+
   function getEnglishVoices() {
     var list = state.voices.slice();
     list.sort(function (a, b) {
@@ -107,32 +147,197 @@
     return list;
   }
 
-  /** 挑选实际使用的语音：优先用户选的（且本次会话没坏过），其次本地优先 + 口音偏好。 */
-  function pickVoice() {
+  function pickLocalVoice() {
     if (!state.voices.length) loadVoices();
-
-    if (state.voiceName) {
-      var chosen = state.voices.filter(function (v) { return v.name === state.voiceName; })[0];
-      // 本次会话里已被判定“出不了声”的语音不再使用（用户仍可在下拉里重新选）
-      if (chosen && !failedVoices[chosen.name]) return chosen;
-    }
-
-    var ordered = getEnglishVoices(); // 本地优先
-    var wantUK = state.accent === 'UK';
-    var pref = wantUK ? 'en-gb' : 'en-us';
+    var ordered = getEnglishVoices();
+    var pref = state.accent === 'UK' ? 'en-gb' : 'en-us';
     var byAccent = ordered.filter(function (v) {
-      return v.lang && v.lang.toLowerCase().indexOf(pref) === 0;
+      return isLocalVoice(v) && v.lang && v.lang.toLowerCase().indexOf(pref) === 0;
     });
-
-    // 口音匹配的本地语音 → 任意本地语音 → 口音匹配的云端语音 → 任意
-    var localAccent = byAccent.filter(isLocalVoice)[0];
-    if (localAccent) return localAccent;
+    if (byAccent.length) return byAccent[0];
     var localAny = ordered.filter(isLocalVoice)[0];
-    if (localAny) return localAny;
-    return byAccent[0] || ordered[0] || null;
+    return localAny || null;
   }
 
-  /** 用指定语音构造 utterance；voice 为空时退回语言标签。 */
+  // 记住本次会话为 edge 选项选中的云端语音，避免语音清单刷新时在
+  // “Ava Multilingual / Ava” 之间来回切换（换 voice 会重新冷启动）。
+  var cloudCache = {};
+
+  function findCloudVoice(kind) {
+    var cached = cloudCache[kind];
+    // 直接复用同一个 voice 对象：Edge 的语音清单会刷新/改名，
+    // 只要还握着旧对象就不要换 voice（换 voice 会重新冷启动）。
+    if (cached && isCloudVoice(cached)) return cached;
+    var prefs = kind === 'female' ? FEMALE_PREFS : MALE_PREFS;
+    var clouds = state.voices.filter(isCloudVoice);
+    for (var i = 0; i < prefs.length; i++) {
+      var hit = clouds.filter(function (v) { return (v.name || '').indexOf(prefs[i]) >= 0; })[0];
+      if (hit) { cloudCache[kind] = hit; return hit; }
+    }
+    // 兜底：任意一条英语云端语音（仍只用于 edge 选项）
+    var any = clouds.filter(function (v) { return /online|natural/i.test(v.name || ''); })[0] || null;
+    if (any) cloudCache[kind] = any;
+    return any;
+  }
+
+  function getVoiceOptions() {
+    return VOICE_OPTIONS.map(function (o) {
+      var available = true;
+      if (o.id === 'youdao' || o.id === 'baidu') available = audioSupported;
+      else if (o.id === 'edge-female') available = !!findCloudVoice('female');
+      else if (o.id === 'edge-male') available = !!findCloudVoice('male');
+      else if (o.id === 'local') available = !!pickLocalVoice();
+      return { id: o.id, zh: o.zh, en: o.en, available: available };
+    });
+  }
+
+  // ---------------- 在线音频（有道 / 百度） ----------------
+
+  var audioEl = null;
+
+  function getAudio() {
+    if (audioEl) return audioEl;
+    try {
+      audioEl = new Audio();
+      audioEl.id = 'speechAudio';
+      audioEl.preload = 'auto';
+      audioEl.style.display = 'none';
+      (document.body || document.documentElement).appendChild(audioEl);
+    } catch (e) {
+      audioEl = null;
+    }
+    return audioEl;
+  }
+
+  function stopAudio() {
+    if (!audioEl) return;
+    try { audioEl.oncanplay = audioEl.onplaying = audioEl.onended = audioEl.onerror = null; } catch (e) {}
+    try { audioEl.pause(); } catch (e) {}
+    try { audioEl.removeAttribute('src'); audioEl.load(); } catch (e) {}
+  }
+
+  function shouldRouteYoudaoToBaidu(text) {
+    if (!text) return false;
+    if (text.length > 20) return true;
+    var ends = text.match(/[.!?]/g);
+    return !!ends && ends.length > 1;
+  }
+
+  function youdaoUrl(text) {
+    var type = state.accent === 'UK' ? 1 : 2;
+    return 'https://dict.youdao.com/dictvoice?audio=' + encodeURIComponent(text) + '&type=' + type;
+  }
+
+  function baiduUrl(text) {
+    var lan = /[\u4e00-\u9fa5]/.test(text) ? 'zh' : 'en';
+    var spd = Math.max(1, Math.min(5, Math.round(3 * state.rate)));
+    return 'https://fanyi.baidu.com/gettts?lan=' + lan + '&text=' + encodeURIComponent(text) + '&spd=' + spd + '&source=web';
+  }
+
+  function playAudio(url, handlers, myGen) {
+    var a = getAudio();
+    if (!a) {
+      if (handlers && handlers.onError) handlers.onError();
+      return;
+    }
+    stopAudio();
+    var started = false;
+    var finished = false;
+    var timer = null;
+
+    function clearTimer() {
+      if (timer) { clearTimeout(timer); timer = null; }
+    }
+
+    function detach() {
+      try { a.oncanplay = a.onplaying = a.onended = a.onerror = null; } catch (e) {}
+    }
+
+    function markStart() {
+      if (started || finished || myGen !== stopGen) return;
+      started = true;
+      clearTimer();
+      if (handlers && handlers.onStart) handlers.onStart();
+    }
+
+    function fail() {
+      if (finished) return;
+      finished = true;
+      clearTimer();
+      detach();
+      try { a.pause(); } catch (e) {}
+      if (handlers && handlers.onError) handlers.onError();
+    }
+
+    function done() {
+      if (finished) return;
+      finished = true;
+      clearTimer();
+      detach();
+      if (handlers && handlers.onEnd) handlers.onEnd();
+    }
+
+    a.oncanplay = markStart;
+    a.onplaying = markStart;
+    a.onended = function () { if (myGen !== stopGen) return; done(); };
+    a.onerror = function () { if (myGen !== stopGen) return; fail(); };
+
+    a.src = url;
+    try { a.load(); } catch (e) {}
+    // load() 会把 playbackRate 重置为 defaultPlaybackRate，所以必须在 load 之后设
+    try {
+      a.defaultPlaybackRate = state.rate;
+      a.playbackRate = state.rate;
+    } catch (e) {}
+    var p = null;
+    try { p = a.play(); } catch (e) { fail(); return; }
+    if (p && typeof p.catch === 'function') {
+      p.catch(function () { if (myGen === stopGen) fail(); });
+    }
+
+    timer = setTimeout(function () {
+      if (myGen !== stopGen) return;
+      if (!started && !finished) fail();
+    }, AUDIO_TIMEOUT_MS);
+  }
+
+  function speakOnline(text, id, handlers, myGen) {
+    var chain = [];
+    if (id === 'youdao') chain = shouldRouteYoudaoToBaidu(text) ? ['baidu'] : ['youdao', 'baidu'];
+    else chain = ['baidu'];
+
+    var idx = 0;
+
+    function next() {
+      if (myGen !== stopGen) return;
+      if (idx >= chain.length) {
+        localFallback();
+        return;
+      }
+      var kind = chain[idx++];
+      playAudio(kind === 'youdao' ? youdaoUrl(text) : baiduUrl(text), {
+        onStart: function () { if (myGen === stopGen && handlers && handlers.onStart) handlers.onStart(); },
+        onEnd: function () { if (myGen === stopGen && handlers && handlers.onEnd) handlers.onEnd(); },
+        onError: next
+      }, myGen);
+    }
+
+    function localFallback() {
+      var from = chain[chain.length - 1] || id; // 提示“最后尝试的那一项”连不上
+      emitFallback(fallbackInfo(from, 'local', 'network'));
+      var voice = pickLocalVoice();
+      if (voice && supported) {
+        startUtterance(myGen, text, voice, handlers, false);
+      } else if (handlers && handlers.onEnd) {
+        handlers.onEnd();
+      }
+    }
+
+    next();
+  }
+
+  // ---------------- Web Speech ----------------
+
   function buildUtterance(text, voice) {
     var u = new SpeechSynthesisUtterance(text);
     u.rate = state.rate;
@@ -146,18 +351,8 @@
     return u;
   }
 
-  /** 本次会话里剩下的最佳本地语音；没有则返回 null。 */
   function bestLocalVoice() {
-    var list = getEnglishVoices();
-    for (var i = 0; i < list.length; i++) {
-      if (isLocalVoice(list[i])) return list[i];
-    }
-    return null;
-  }
-
-  /** 明确标记为云端的语音（localService === false）。本地/未知一律不用看门狗。 */
-  function isCloudVoice(v) {
-    return !!v && v.localService === false;
+    return pickLocalVoice();
   }
 
   function clearWatchdog() {
@@ -167,15 +362,6 @@
     }
   }
 
-  /**
-   * 朗读一段文本。只有**云端语音**才挂「是否收到 start」看门狗：
-   *   冷启动宽限 6s（覆盖 Edge Online 自然语音 ~2.1s 的首次合成），
-   *   成功 start 过之后收紧到 2.5s；宽限内没 start 才判定“出不了声”，
-   *   记黑名单 → cancel → 换最佳本地语音重播一次，并发出回退提示。
-   * 本地语音完全不武装：蓝牙耳机唤醒音频流、系统首次合成都可能让 start 慢于阈值，
-   * 一旦被看门狗 cancel 就会变成“静音”，这正是要避免的。
-   * 重试的 utterance 仍然受 stop() 的代次保护。
-   */
   function startUtterance(myGen, text, voice, handlers, allowRetry) {
     var u = buildUtterance(text, voice);
     var started = false;
@@ -199,18 +385,14 @@
 
     function fallbackOrFinish() {
       if (abandoned || started || myGen !== stopGen) return;
-
-      // 云端语音没出声：记进本次会话黑名单，换本地语音重播一次
-      if (isCloudVoice(voice)) {
-        failedVoices[voice.name] = true;
-      }
-      // 只有真超时/真报错才 cancel；宽限期内绝不打断正在等待的云端语音
+      if (isCloudVoice(voice)) failedVoices[voice.name] = true;
       try { synth.cancel(); } catch (e) {}
 
       if (allowRetry && isCloudVoice(voice)) {
         var fallback = bestLocalVoice();
         if (fallback && fallback.name !== voice.name) {
-          emitFallback({ from: voice.name, to: fallback.name, reason: 'timeout' });
+          var fromId = state.voiceId === 'edge-female' || state.voiceId === 'edge-male' ? state.voiceId : 'edge-female';
+          emitFallback(fallbackInfo(fromId, 'local', 'timeout'));
           abandoned = true;
           disarm();
           startUtterance(myGen, text, fallback, handlers, false);
@@ -218,8 +400,10 @@
         }
       }
 
-      // 没有可回退的语音：也发一次提示，然后按结束处理，别让上层卡死
-      if (isCloudVoice(voice)) emitFallback({ from: voice.name, to: null, reason: 'timeout' });
+      if (isCloudVoice(voice)) {
+        var fromId2 = state.voiceId === 'edge-female' || state.voiceId === 'edge-male' ? state.voiceId : 'edge-female';
+        emitFallback(fallbackInfo(fromId2, 'local', 'timeout'));
+      }
       finish();
     }
 
@@ -227,7 +411,6 @@
       if (myGen !== stopGen || abandoned) return;
       started = true;
       disarm();
-      // 成功出声一次即视为预热，之后的云端语音用更短的宽限
       if (isCloudVoice(voice)) warmedVoices[voice.name] = true;
       if (handlers && handlers.onStart) handlers.onStart();
     };
@@ -239,15 +422,10 @@
 
     u.onerror = function () {
       if (myGen !== stopGen || abandoned) return;
-      if (started) {
-        finish();
-        return;
-      }
-      // 还没 start 就报错：云端语音走回退；本地语音按结束处理（不做重试）
+      if (started) { finish(); return; }
       fallbackOrFinish();
     };
 
-    // 关键：本地语音不挂看门狗（慢启动也不能被自己 cancel 掉）
     if (isCloudVoice(voice)) {
       var grace = warmedVoices[voice.name] ? CLOUD_WARM_GRACE_MS : CLOUD_COLD_GRACE_MS;
       timer = setTimeout(function () {
@@ -262,80 +440,102 @@
     synth.speak(u);
   }
 
-  /** 朗读单段文本；onEnd 在朗读结束（或出错）时回调，用于单句循环。
-   *  onEnd 只有在这次朗读未被 stop() 作废时才触发。 */
-  function speak(text, onEnd) {
-    if (!supported || !text) { if (onEnd) onEnd(); return; }
-    stop();                 // 会让 stopGen 自增
-    var myGen = stopGen;
-    // Safari 有时需要先 resume；只在真的暂停时调用，避免给 Edge 云端语音增加额外延迟
-    try { if (synth.paused) synth.resume(); } catch (e) {}
+  function webVoiceForSelection() {
+    var id = state.voiceId;
+    if (id === 'edge-female' || id === 'edge-male') {
+      var v = findCloudVoice(id === 'edge-female' ? 'female' : 'male');
+      if (v && !failedVoices[v.name]) return v;
+      return bestLocalVoice();
+    }
+    return bestLocalVoice();
+  }
 
-    startUtterance(
-      myGen,
-      text,
-      pickVoice(),
-      {
-        onEnd: function () { if (myGen === stopGen && onEnd) onEnd(); }
-      },
-      true
-    );
+  function dispatch(text, handlers, myGen) {
+    var id = state.voiceId;
+    stopAudio();
+    if (id === 'youdao' || id === 'baidu') {
+      speakOnline(text, id, handlers, myGen);
+      return;
+    }
+    startUtterance(myGen, text, webVoiceForSelection(), handlers, true);
+  }
+
+  // ---------------- 对外 API ----------------
+
+  function speak(text, onEnd) {
+    if (!text) { if (onEnd) onEnd(); return; }
+    if (!anySupported) { if (onEnd) onEnd(); return; }
+    stop();
+    var myGen = stopGen;
+    dispatch(text, { onEnd: function () { if (myGen === stopGen && onEnd) onEnd(); } }, myGen);
   }
 
   function speakSequence(sentences, onSentenceStart, onAllDone) {
-    if (!supported || !sentences || !sentences.length) return;
+    if (!sentences || !sentences.length) return;
+    if (!anySupported) return;
     stop();
     var myGen = stopGen;
     state.playingAll = true;
     var i = 0;
 
     function next() {
-      if (myGen !== stopGen) return; // 已被 stop() 作废，不再推进
+      if (myGen !== stopGen) return;
       if (!state.playingAll || i >= sentences.length) {
         state.playingAll = false;
         if (onAllDone) onAllDone();
         return;
       }
       var idx = i;
-      startUtterance(
-        myGen,
-        sentences[idx],
-        pickVoice(),
-        {
-          onStart: function () { if (myGen === stopGen && onSentenceStart) onSentenceStart(idx); },
-          onEnd: function () { if (myGen !== stopGen) return; i++; next(); }
-        },
-        true
-      );
+      dispatch(sentences[idx], {
+        onStart: function () { if (myGen === stopGen && onSentenceStart) onSentenceStart(idx); },
+        onEnd: function () { if (myGen !== stopGen) return; i++; next(); }
+      }, myGen);
     }
 
     next();
   }
 
   function stop() {
-    if (!supported) return;
     state.playingAll = false;
-    stopGen++;          // 让所有待触发的 onEnd 回调失效
-    clearWatchdog();    // 清掉可能挂起的“看门狗”，避免退出页面后又被重播
-    // 只在真的有声音/排队时才 cancel：空闲时 cancel 会把 Edge 云端语音的预热状态
-    // 打回冷启动（实测下一句 start 会从 ~20ms 变成 ~250ms）。
-    try {
-      if (synth.speaking || synth.pending) synth.cancel();
-    } catch (e) {}
+    stopGen++;
+    clearWatchdog();
+    stopAudio();
+    if (supported) {
+      try {
+        if (synth.speaking || synth.pending) synth.cancel();
+      } catch (e) {}
+    }
   }
 
-  function setRate(r) { state.rate = r; localStorage.setItem(LS_RATE, String(r)); }
-  function setAccent(a) { state.accent = (a === 'UK') ? 'UK' : 'US'; localStorage.setItem(LS_ACCENT, state.accent); }
-  function setVoiceName(name) {
-    state.voiceName = name || '';
-    // 用户重新显式选中同一条语音：清掉“失效”记录，允许再次尝试
-    if (state.voiceName) delete failedVoices[state.voiceName];
-    localStorage.setItem(LS_VOICE, state.voiceName);
+  function setRate(r) {
+    var v = parseFloat(r);
+    if (!isFinite(v) || v <= 0) return;
+    state.rate = v;
+    localStorage.setItem(LS_RATE, String(v));
+    if (audioEl) {
+      try { audioEl.playbackRate = v; } catch (e) {}
+    }
   }
+
+  function setAccent(a) {
+    state.accent = a === 'UK' ? 'UK' : 'US';
+    localStorage.setItem(LS_ACCENT, state.accent);
+  }
+
+  function setVoiceName(name) {
+    state.voiceId = normalizeVoiceId(name);
+    if (state.voiceId === 'edge-female' || state.voiceId === 'edge-male') {
+      var v = findCloudVoice(state.voiceId === 'edge-female' ? 'female' : 'male');
+      if (v) delete failedVoices[v.name]; // 用户重新显式选中：清失效，允许再次尝试
+    }
+    localStorage.setItem(LS_VOICE, state.voiceId);
+  }
+
   function getRate() { return state.rate; }
   function getAccent() { return state.accent; }
-  function getVoiceName() { return state.voiceName; }
-  function isSupported() { return supported; }
+  function getVoiceName() { return state.voiceId; }
+  function isSupported() { return anySupported; }
+
   function onVoicesReady(cb) {
     voicesReadyCbs.push(cb);
     if (state.voices.length) cb(getEnglishVoices());
@@ -351,6 +551,7 @@
     getRate: getRate,
     getAccent: getAccent,
     getVoiceName: getVoiceName,
+    getVoiceOptions: getVoiceOptions,
     getEnglishVoices: getEnglishVoices,
     onVoicesReady: onVoicesReady,
     onFallback: onFallback,

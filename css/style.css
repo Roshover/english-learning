@@ -593,3 +593,19 @@ body {
   .review-word { font-size: 26px; }
   .review-card { padding: 22px 18px; }
 }
+
+/* ---------- 全局设置（语音 / 语速 / 口音） ---------- */
+.settings-btn { font-size: 16px; line-height: 1; padding: 5px 9px; }
+.settings-card { max-width: 420px; }
+.settings-field {
+  display: flex; flex-direction: column; gap: 6px;
+  margin: 0 0 14px; font-size: 13px; color: var(--text-soft);
+}
+.settings-field .ctrl-select { width: 100%; }
+.settings-rate { display: flex; align-items: center; gap: 10px; }
+.settings-rate .ctrl-range { flex: 1; }
+.settings-hint {
+  margin: 10px 0 0; padding: 8px 10px; border-radius: 8px;
+  background: var(--primary-soft); color: var(--text);
+  font-size: 12.5px; line-height: 1.5;
+}
