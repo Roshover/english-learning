@@ -1,12 +1,16 @@
 /**
  * speech.js — 朗读封装（Web Speech + 在线音频）
  *
- * 5 种朗读方式（下拉里按可用性展示）：
+ * 默认语音（单词/例句/句型等）的 5 种方式（下拉里按可用性展示）：
  *   youdao      在线 · 有道（单词/短语；<audio> 播放，无 CORS 限制）
  *   baidu       在线 · 百度（整句/中文；<audio> 播放）
  *   edge-female Edge 云端 · 女声（Web Speech，需 Edge）
  *   edge-male   Edge 云端 · 男声（Web Speech，需 Edge）
  *   local       本地系统语音（自动挑，断网兜底）
+ * 另会把本机具体的本地英文语音逐个列出（id 形如 local:<voice.name>）。
+ * 对话行按角色分两路声音（right = guest/me/self，left = 其他 roleKey），
+ * 用 localStorage 的 rte_role_voice_right / rte_role_voice_left 记住用户选择；
+ * 未选择时按当前本机语音动态解析为两个不同性别的本地声音。
  *
  * 设计要点：
  *   - 本地语音永不武装看门狗（慢启动不能被 cancel）；
@@ -25,13 +29,14 @@
   var LS_VOICE = 'rte_voice';
   var LS_RATE = 'rte_rate';
   var LS_ACCENT = 'rte_accent';
+  var LS_ROLE_VOICE = { right: 'rte_role_voice_right', left: 'rte_role_voice_left' };
 
   var VOICE_OPTIONS = [
-    { id: 'youdao', zh: '在线 · 有道（单词/短语）', en: 'Online · Youdao (words)' },
-    { id: 'baidu', zh: '在线 · 百度（整句）', en: 'Online · Baidu (sentences)' },
-    { id: 'edge-female', zh: 'Edge 云端 · 女声', en: 'Edge cloud · female' },
-    { id: 'edge-male', zh: 'Edge 云端 · 男声', en: 'Edge cloud · male' },
-    { id: 'local', zh: '本地系统语音（自动）', en: 'Local system voice (auto)' }
+    { id: 'youdao', zh: '在线 · 有道（单词/短语）', en: 'Online · Youdao (words)', gender: 'unknown', kind: 'online' },
+    { id: 'baidu', zh: '在线 · 百度（整句）', en: 'Online · Baidu (sentences)', gender: 'unknown', kind: 'online' },
+    { id: 'edge-female', zh: 'Edge 云端 · 女声', en: 'Edge cloud · female', gender: 'female', kind: 'edge' },
+    { id: 'edge-male', zh: 'Edge 云端 · 男声', en: 'Edge cloud · male', gender: 'male', kind: 'edge' },
+    { id: 'local', zh: '本地系统语音（自动）', en: 'Local system voice (auto)', gender: 'unknown', kind: 'local' }
   ];
   var VOICE_IDS = VOICE_OPTIONS.map(function (o) { return o.id; });
   var DEFAULT_VOICE = 'local';
@@ -41,6 +46,8 @@
   var MALE_PREFS = ['William Multilingual', 'William', 'Guy'];
 
   function normalizeVoiceId(raw) {
+    // local:<voice.name> 即使当前语音清单还没加载出来也要保留，避免覆盖用户选择
+    if (typeof raw === 'string' && raw.indexOf('local:') === 0 && raw.length > 6) return raw;
     return VOICE_IDS.indexOf(raw) >= 0 ? raw : DEFAULT_VOICE; // 旧值（Web Speech 名称）→ 默认
   }
 
@@ -74,11 +81,49 @@
     fallbackCbs.push(cb);
   }
 
+  // 按常见语音名做性别启发式（仅覆盖常见命名，判断不了返回 unknown，不瞎猜）
+  var FEMALE_NAME_RE = /(^|[^a-z])(zira|hazel|susan|samantha|victoria|karen|serena|kate|allison|ava|aria|jenny|michelle|eva|monica|paulina|sonia|libby|clara|emily|amber|ashley|cora|elizabeth|jane|nancy|linda|heather|sarah|sara|mia|luna|moira|tessa|veena|fiona|nicky|joelle|kathy|zoe|female|google us english)(?![a-z])/i;
+  var MALE_NAME_RE = /(^|[^a-z])(david|mark|george|james|daniel|alex|fred|tom|aaron|guy|william|ryan|thomas|oliver|brian|christopher|eric|jason|roger|steffan|sean|andrew|matthew|arthur|gordon|rishi|evan|nathan|liam|noah|male|google uk english male)(?![a-z])/i;
+
+  function voiceGender(name) {
+    var n = String(name || '');
+    if (!n) return 'unknown';
+    if (FEMALE_NAME_RE.test(n)) return 'female';
+    if (MALE_NAME_RE.test(n)) return 'male';
+    return 'unknown';
+  }
+
+  function localNameFromId(id) {
+    return typeof id === 'string' && id.indexOf('local:') === 0 ? id.slice(6) : '';
+  }
+
+  function localOptionLabel(id) {
+    var name = localNameFromId(id);
+    var g = voiceGender(name);
+    var zhGender = g === 'male' ? '男声' : g === 'female' ? '女声' : '';
+    var enGender = g === 'male' ? 'male' : g === 'female' ? 'female' : '';
+    return {
+      id: id,
+      zh: '本地 · ' + name + (zhGender ? '（' + zhGender + '）' : ''),
+      en: 'Local · ' + name + (enGender ? ' (' + enGender + ')' : ''),
+      gender: g,
+      kind: 'local'
+    };
+  }
+
   function optionLabel(id) {
     for (var i = 0; i < VOICE_OPTIONS.length; i++) {
       if (VOICE_OPTIONS[i].id === id) return VOICE_OPTIONS[i];
     }
-    return { id: id, zh: id, en: id };
+    if (localNameFromId(id)) return localOptionLabel(id);
+    return { id: id, zh: id, en: id, gender: 'unknown', kind: 'unknown' };
+  }
+
+  function optionGender(id) {
+    if (id === 'edge-female') return 'female';
+    if (id === 'edge-male') return 'male';
+    if (localNameFromId(id)) return voiceGender(localNameFromId(id));
+    return 'unknown';
   }
 
   function fallbackInfo(fromId, toId, reason) {
@@ -147,16 +192,31 @@
     return list;
   }
 
-  function pickLocalVoice() {
+  function findLocalVoiceByName(name) {
+    if (!name) return null;
+    for (var i = 0; i < state.voices.length; i++) {
+      if (isLocalVoice(state.voices[i]) && state.voices[i].name === name) return state.voices[i];
+    }
+    return null;
+  }
+
+  // gender 省略时维持旧行为：口音匹配的本地声优先，其次任意本地声
+  function pickLocalVoice(gender) {
     if (!state.voices.length) loadVoices();
     var ordered = getEnglishVoices();
     var pref = state.accent === 'UK' ? 'en-gb' : 'en-us';
-    var byAccent = ordered.filter(function (v) {
-      return isLocalVoice(v) && v.lang && v.lang.toLowerCase().indexOf(pref) === 0;
-    });
-    if (byAccent.length) return byAccent[0];
-    var localAny = ordered.filter(isLocalVoice)[0];
-    return localAny || null;
+    var locals = ordered.filter(isLocalVoice);
+    function accentFirst(list) {
+      var byAccent = list.filter(function (v) {
+        return v.lang && v.lang.toLowerCase().indexOf(pref) === 0;
+      });
+      return byAccent[0] || list[0] || null;
+    }
+    if (gender === 'male' || gender === 'female') {
+      var sameGender = locals.filter(function (v) { return voiceGender(v.name) === gender; });
+      if (sameGender.length) return accentFirst(sameGender);
+    }
+    return accentFirst(locals);
   }
 
   // 记住本次会话为 edge 选项选中的云端语音，避免语音清单刷新时在
@@ -181,14 +241,209 @@
   }
 
   function getVoiceOptions() {
-    return VOICE_OPTIONS.map(function (o) {
+    var fixed = VOICE_OPTIONS.map(function (o) {
       var available = true;
       if (o.id === 'youdao' || o.id === 'baidu') available = audioSupported;
       else if (o.id === 'edge-female') available = !!findCloudVoice('female');
       else if (o.id === 'edge-male') available = !!findCloudVoice('male');
       else if (o.id === 'local') available = !!pickLocalVoice();
-      return { id: o.id, zh: o.zh, en: o.en, available: available };
+      var gender = o.gender;
+      if (o.id === 'local') {
+        // “自动”的实际性别跟随当前选中的本地声；语音还没加载时如实标 unknown
+        var auto = pickLocalVoice();
+        gender = auto ? voiceGender(auto.name) : 'unknown';
+      }
+      return { id: o.id, zh: o.zh, en: o.en, available: available, gender: gender, kind: o.kind };
     });
+    var seen = {};
+    var locals = getEnglishVoices().filter(isLocalVoice).filter(function (v) {
+      if (seen[v.name]) return false;
+      seen[v.name] = true;
+      return true;
+    }).map(function (v) {
+      var id = 'local:' + v.name;
+      var lab = localOptionLabel(id);
+      return { id: id, zh: lab.zh, en: lab.en, available: true, gender: lab.gender, kind: 'local' };
+    });
+    return fixed.concat(locals);
+  }
+
+  // 角色下拉只列「当前可用 + 性别明确（male/female）」的本地具体声 / Edge 声，
+  // 避免选到 unknown 性别导致“一男一女”落空；'local' 自动不参与角色选择。
+  function getRoleVoiceOptions() {
+    return getVoiceOptions().filter(function (o) {
+      if (!o.available) return false;
+      if (o.gender !== 'male' && o.gender !== 'female') return false;
+      if (o.kind !== 'local' && o.kind !== 'edge') return false;
+      return o.id !== 'local';
+    });
+  }
+
+  // ---------------- 对话按角色分声（阶段 1） ----------------
+
+  var RIGHT_ROLE_KEYS = { guest: true, me: true, self: true };
+
+  function roleSide(roleKey) {
+    return RIGHT_ROLE_KEYS[roleKey] ? 'right' : 'left';
+  }
+
+  function normalizeSide(side) {
+    return side === 'left' ? 'left' : 'right';
+  }
+
+  // 用户可选择的角色声音：只接受性别明确的 Edge 声 / 本地具体声
+  function isRoleVoiceId(id) {
+    if (id === 'edge-female' || id === 'edge-male') return true;
+    if (localNameFromId(id)) {
+      var g = voiceGender(localNameFromId(id));
+      return g === 'male' || g === 'female';
+    }
+    return false;
+  }
+
+  // 已保存偏好只要是这两个形状就承认（本地具体名的性别启发式可能随浏览器变化），
+  // 这样既不会静默丢弃/覆盖，也能在设置面板里显示“不可用 + 实际生效值”。
+  function isStoredRoleVoiceId(id) {
+    if (id === 'edge-female' || id === 'edge-male') return true;
+    return !!localNameFromId(id);
+  }
+
+  function getDialogueVoicePreference(side) {
+    var s = normalizeSide(side);
+    var raw = '';
+    try { raw = localStorage.getItem(LS_ROLE_VOICE[s]) || ''; } catch (e) {}
+    return isStoredRoleVoiceId(raw) ? raw : '';
+  }
+
+  // 只挑指定性别的本地声（没有就返回 null，调用方再兜底）
+  function bestLocalForGender(gender) {
+    var locals = getEnglishVoices().filter(isLocalVoice);
+    var matches = locals.filter(function (v) { return voiceGender(v.name) === gender; });
+    if (!matches.length) return null;
+    var pref = state.accent === 'UK' ? 'en-gb' : 'en-us';
+    var byAccent = matches.filter(function (v) {
+      return v.lang && v.lang.toLowerCase().indexOf(pref) === 0;
+    });
+    return byAccent[0] || matches[0];
+  }
+
+  function localIdForGender(gender) {
+    var v = pickLocalVoice(gender === 'male' || gender === 'female' ? gender : null);
+    return v ? 'local:' + v.name : 'local';
+  }
+
+  // 未配置角色声音时，右侧默认跟随“默认语音”里的本地声（默认语音是 local 自动 /
+  // 在线 / Edge 时取本机自动挑的本地声），尽量让角色默认与用户当前默认语音一致。
+  function defaultLocalVoiceForRoles() {
+    var id = state.voiceId;
+    if (id === 'local') return pickLocalVoice();
+    if (localNameFromId(id)) {
+      var chosen = findLocalVoiceByName(localNameFromId(id));
+      if (chosen) return chosen;
+      var g = voiceGender(localNameFromId(id));
+      if (g === 'male' || g === 'female') {
+        var same = bestLocalForGender(g);
+        if (same) return same;
+      }
+      return pickLocalVoice();
+    }
+    if (id === 'edge-female' || id === 'edge-male') {
+      return bestLocalForGender(id === 'edge-female' ? 'female' : 'male') || pickLocalVoice();
+    }
+    return pickLocalVoice();
+  }
+
+  /**
+   * 首次无配置时的动态默认值：右侧=默认本地声（“默认语音”对应的本地声，local 自动时取本机自动挑的那条），
+   * 左侧=相反性别的本地声；若本机拿不到不同性别则优雅回退到另一条/同一条本地声。
+   * 绝不写 localStorage（只有用户显式选择才持久化）。
+   */
+  function roleDefaults() {
+    var auto = defaultLocalVoiceForRoles();
+    var locals = getEnglishVoices().filter(isLocalVoice);
+    var right = null;
+    var left = null;
+
+    function otherThan(v) {
+      if (!v) return locals[0] || null;
+      return locals.filter(function (x) { return x.name !== v.name; })[0] || v;
+    }
+
+    if (auto) {
+      var autoGender = voiceGender(auto.name);
+      if (autoGender === 'male' || autoGender === 'female') {
+        right = auto;
+        left = bestLocalForGender(autoGender === 'male' ? 'female' : 'male') || otherThan(auto);
+      } else {
+        // 默认自动声性别不明时，优先用本机性别明确的本地声来组一男一女
+        var male = bestLocalForGender('male');
+        var female = bestLocalForGender('female');
+        if (male && female) {
+          var ordered = getEnglishVoices().filter(isLocalVoice);
+          if (ordered.indexOf(female) >= 0 && (ordered.indexOf(male) < 0 || ordered.indexOf(female) < ordered.indexOf(male))) {
+            right = female;
+            left = male;
+          } else {
+            right = male;
+            left = female;
+          }
+        } else if (male || female) {
+          right = male || female;
+          left = otherThan(right);
+        } else {
+          right = auto;
+          left = otherThan(auto);
+        }
+      }
+    } else {
+      right = null;
+      left = null;
+    }
+
+    if (right && !left) left = right;
+    return {
+      right: right ? 'local:' + right.name : 'local',
+      left: left ? 'local:' + left.name : (right ? 'local:' + right.name : 'local')
+    };
+  }
+
+  // 运行时真正生效的对话声音 id（已保存但当前不可用时回退到同性别可用本地声，不改 localStorage）
+  function getDialogueVoice(side) {
+    var s = normalizeSide(side);
+    var pref = getDialogueVoicePreference(s);
+    if (!pref) {
+      var defaults = roleDefaults();
+      return defaults[s];
+    }
+    if (pref === 'edge-female' || pref === 'edge-male') {
+      var kind = pref === 'edge-female' ? 'female' : 'male';
+      var cloud = findCloudVoice(kind);
+      if (cloud && !failedVoices[cloud.name]) return pref;
+      return localIdForGender(kind);
+    }
+    var name = localNameFromId(pref);
+    if (findLocalVoiceByName(name)) return pref;
+    var g = voiceGender(name);
+    if (g === 'male' || g === 'female') return localIdForGender(g);
+    // 保存的本地声不但本机没有、连性别也判断不了：回退到该侧默认的本地声
+    return roleDefaults()[s];
+  }
+
+  // 用户显式选择角色声音：只接受性别明确的 Edge 声或本地具体声；写 localStorage
+  function setDialogueVoice(side, id) {
+    var s = normalizeSide(side);
+    if (!isRoleVoiceId(id)) return false;
+    try { localStorage.setItem(LS_ROLE_VOICE[s], id); } catch (e) {}
+    if (id === 'edge-female' || id === 'edge-male') {
+      var cloud = findCloudVoice(id === 'edge-female' ? 'female' : 'male');
+      if (cloud) delete failedVoices[cloud.name]; // 显式重新选择：清掉本次会话的失效记录
+    }
+    return true;
+  }
+
+  function getVoiceLabel(id) {
+    var l = optionLabel(id);
+    return { id: id, zh: l.zh, en: l.en, gender: l.gender || 'unknown', kind: l.kind || 'unknown' };
   }
 
   // ---------------- 在线音频（有道 / 百度） ----------------
@@ -362,7 +617,8 @@
     }
   }
 
-  function startUtterance(myGen, text, voice, handlers, allowRetry) {
+  // requestedId：这次实际“请求”的语音选项 id（用于回退提示的 fromId，按角色选声时不能看全局 state.voiceId）
+  function startUtterance(myGen, text, voice, handlers, allowRetry, requestedId) {
     var u = buildUtterance(text, voice);
     var started = false;
     var abandoned = false;
@@ -383,26 +639,38 @@
       if (handlers && handlers.onEnd) handlers.onEnd();
     }
 
+    function fallbackFromId() {
+      if (requestedId) return requestedId;
+      if (isCloudVoice(voice)) {
+        var g = voiceGender(voice.name);
+        return g === 'male' ? 'edge-male' : 'edge-female';
+      }
+      return state.voiceId;
+    }
+
     function fallbackOrFinish() {
       if (abandoned || started || myGen !== stopGen) return;
       if (isCloudVoice(voice)) failedVoices[voice.name] = true;
       try { synth.cancel(); } catch (e) {}
 
+      var fromId = fallbackFromId();
       if (allowRetry && isCloudVoice(voice)) {
-        var fallback = bestLocalVoice();
+        // 本地回退优先选同性别：edge-female → 本地女声，edge-male → 本地男声
+        var gender = optionGender(fromId);
+        if (gender === 'unknown') gender = voiceGender(voice.name);
+        var fallback = pickLocalVoice(gender);
         if (fallback && fallback.name !== voice.name) {
-          var fromId = state.voiceId === 'edge-female' || state.voiceId === 'edge-male' ? state.voiceId : 'edge-female';
-          emitFallback(fallbackInfo(fromId, 'local', 'timeout'));
+          var toId = 'local:' + fallback.name;
+          emitFallback(fallbackInfo(fromId, toId, 'timeout'));
           abandoned = true;
           disarm();
-          startUtterance(myGen, text, fallback, handlers, false);
+          startUtterance(myGen, text, fallback, handlers, false, toId);
           return;
         }
       }
 
       if (isCloudVoice(voice)) {
-        var fromId2 = state.voiceId === 'edge-female' || state.voiceId === 'edge-male' ? state.voiceId : 'edge-female';
-        emitFallback(fallbackInfo(fromId2, 'local', 'timeout'));
+        emitFallback(fallbackInfo(fromId, 'local', 'timeout'));
       }
       finish();
     }
@@ -440,34 +708,66 @@
     synth.speak(u);
   }
 
-  function webVoiceForSelection() {
-    var id = state.voiceId;
+  // id 可以是旧选项 id，也可以是 local:<voice.name>；本地具体声暂时找不到时回退到最佳本地声
+  function webVoiceForSelection(id) {
+    id = normalizeVoiceId(id || state.voiceId);
     if (id === 'edge-female' || id === 'edge-male') {
-      var v = findCloudVoice(id === 'edge-female' ? 'female' : 'male');
+      var kind = id === 'edge-female' ? 'female' : 'male';
+      var v = findCloudVoice(kind);
       if (v && !failedVoices[v.name]) return v;
-      return bestLocalVoice();
+      return pickLocalVoice(kind);
+    }
+    if (localNameFromId(id)) {
+      var name = localNameFromId(id);
+      return findLocalVoiceByName(name) || pickLocalVoice(voiceGender(name));
     }
     return bestLocalVoice();
   }
 
-  function dispatch(text, handlers, myGen) {
-    var id = state.voiceId;
+  // options: { voiceId } 显式指定；{ side: 'left'|'right' }；{ roleKey }；都省略 = 全局默认语音
+  function requestVoiceId(options) {
+    if (options && options.voiceId) return normalizeVoiceId(options.voiceId);
+    if (options && (options.side === 'left' || options.side === 'right')) return getDialogueVoice(options.side);
+    if (options && options.roleKey) return getDialogueVoice(roleSide(options.roleKey));
+    return state.voiceId;
+  }
+
+  function dispatch(text, handlers, myGen, options) {
+    var id = requestVoiceId(options);
     stopAudio();
     if (id === 'youdao' || id === 'baidu') {
       speakOnline(text, id, handlers, myGen);
       return;
     }
-    startUtterance(myGen, text, webVoiceForSelection(), handlers, true);
+    if (!supported) {
+      if (handlers && handlers.onEnd) handlers.onEnd();
+      return;
+    }
+    startUtterance(myGen, text, webVoiceForSelection(id), handlers, true, id);
   }
 
   // ---------------- 对外 API ----------------
 
-  function speak(text, onEnd) {
+  // speak(text) / speak(text, onEnd) 保持旧签名；第三参数 options 可选：
+  //   { roleKey: 'guest' | 'staff' | ... }  对话台词按角色选声
+  //   { side: 'right' | 'left' }            直接指定对话左右两路
+  //   { voiceId: 'edge-female' | 'local:<name>' | ... }  显式指定（仍受既有看门狗/回退约束）
+  // 也兼容 speak(text, options) 的写法。
+  function speak(text, onEnd, options) {
+    if (onEnd && typeof onEnd === 'object') { options = onEnd; onEnd = null; }
     if (!text) { if (onEnd) onEnd(); return; }
     if (!anySupported) { if (onEnd) onEnd(); return; }
     stop();
     var myGen = stopGen;
-    dispatch(text, { onEnd: function () { if (myGen === stopGen && onEnd) onEnd(); } }, myGen);
+    dispatch(text, { onEnd: function () { if (myGen === stopGen && onEnd) onEnd(); } }, myGen, options);
+  }
+
+  // 旧调用：字符串数组（按全局默认语音）；新调用：数组项可为 { text, roleKey } 等
+  // 带角色的对象项会逐句按角色解析声音（playAll / 连读）。
+  function sequenceItem(item) {
+    if (typeof item === 'string') return { text: item, options: null };
+    if (item && typeof item === 'object') return { text: item.text, options: item };
+    return { text: item == null ? '' : String(item), options: null };
   }
 
   function speakSequence(sentences, onSentenceStart, onAllDone) {
@@ -486,10 +786,11 @@
         return;
       }
       var idx = i;
-      dispatch(sentences[idx], {
+      var item = sequenceItem(sentences[idx]);
+      dispatch(item.text, {
         onStart: function () { if (myGen === stopGen && onSentenceStart) onSentenceStart(idx); },
         onEnd: function () { if (myGen !== stopGen) return; i++; next(); }
-      }, myGen);
+      }, myGen, item.options);
     }
 
     next();
@@ -552,9 +853,15 @@
     getAccent: getAccent,
     getVoiceName: getVoiceName,
     getVoiceOptions: getVoiceOptions,
+    getRoleVoiceOptions: getRoleVoiceOptions,
     getEnglishVoices: getEnglishVoices,
     onVoicesReady: onVoicesReady,
     onFallback: onFallback,
-    isSupported: isSupported
+    isSupported: isSupported,
+    roleSide: roleSide,
+    getDialogueVoice: getDialogueVoice,
+    getDialogueVoicePreference: getDialogueVoicePreference,
+    setDialogueVoice: setDialogueVoice,
+    getVoiceLabel: getVoiceLabel
   };
 })();

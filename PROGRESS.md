@@ -1,13 +1,74 @@
 # 项目进度与交接记录
 
-> 最后更新：2026-12-15（内容改为 JSON 单一源 + 启动自动校验导入 + 前端 API-only；部署路线仍待用户选择）
-> 分支：`backend`　基于 `f5db366` 的内容源改造已通过 lead 独立验收（2026-12-15；提交见 git log）
+> 最后更新：2026-12-15（语音阶段 1：对话按角色配音 + 百度 Referer 修复；Kokoro 试点待做，详见第〇节）
+> 分支：`backend`　基于 `81c17f4`；内容源改造与语音阶段 1 均已通过 lead 独立验收（2026-12-15；提交见 git log）
 > 最近 tag：`stage-docs`
 > 这份文件是给「下一次继续做」用的：现状、怎么验证、待办、以及必须由用户拍板的决策。
 
 ---
 
-## 〇、2026-12-15 最新改动：JSON 单一内容源 + 启动自动导入 + API-only
+## 〇、2026-12-15 语音阶段 1：对话按角色配音 + 百度 Referer 修复
+
+用户报告两个问题：① 对话需要一男一女两种声音，但全局只有单一 `state.voiceId`；② 经常提示「在线 · 百度（整句）」连不上，已临时改用「本地系统语音（自动）」。
+
+### 根因
+
+- **角色配音**：之前语音只有全局 `rte_voice`；对话行按钮、气泡、逐句、连读、笔记列表都调 `Speech.speak(text)`，没有 `roleKey` / 左右侧概念。
+- **百度**：`<audio>` 从本站（如 `http://localhost:3000`）请求 `https://fanyi.baidu.com/gettts` 时会带 `Referer: http://localhost:3000/`，百度防盗链返回 **HTTP 200 但 `Content-Type: text/html`、长度 0**；不带 Referer（或带百度自家 Referer）时正常返回 `audio/mpeg`（lead 实测 8/8 次不带 Referer 成功）。`<audio>` 元素的 `referrerPolicy` 属性无效，必须用页面级策略。
+
+### 改法
+
+- `index.html`：`<head>` 增加 `<meta name="referrer" content="same-origin" />`（同源请求照常带 Referer，跨域音频不带；未改音频 URL、未加后端代理）；设置面板新增「对话 · 我方（右侧）」「对话 · 对方（左侧）」两个下拉 + 说明，沿用 `ctrl-select` / `settings-hint`；仅在 `css/style.css` 给 `.settings-card` 加了 `max-height` + `overflow-y: auto` 让新增内容在小屏可滚动，其它无新增 CSS。
+- `js/speech.js`
+  - 保留 5 个选项 id 与原有 `available` 规则；`getVoiceOptions()` 新增 `gender` / `kind`，并把本机具体的本地英文声音列成 `local:<voice.name>`（如 Microsoft David / Mark 男、Microsoft Zira 女）。
+  - 性别按常见语音名启发式判断，判不出为 `unknown`，不乱猜；Edge 女 / 男声固定为已知性别。`local` 自动的 gender 跟随当前自动选中的本地声。
+  - 新增 `roleSide(roleKey)`、`getDialogueVoice(side)`（运行时生效值）、`getDialogueVoicePreference(side)`（localStorage 保存值）、`setDialogueVoice(side, id)`、`getRoleVoiceOptions()`、`getVoiceLabel(id)`。
+  - `speak(text, onEnd, options)`：options 可传 `{ roleKey }` / `{ side }` / `{ voiceId }`；兼容 `speak(text, options)`。`speakSequence` 支持对象项 `{ text, roleKey | side | voiceId }`，旧字符串数组按默认语音。
+  - 无角色配置时动态解析：右侧跟随默认语音对应的本地声（默认语音为 `local` 自动时取本机自动挑的声），左侧取相反性别本地声；不同性别可得时保证两路不同声，取不到时回退另一条 / 同一条本地声；**不写 localStorage**。
+  - 已保存但不可用的声音：运行时回退到同性别本地声（性别判断不了则回退该侧默认本地声），**不覆盖 localStorage**；`local:<name>` 在 voices 尚未加载 / 当前不存在时也保留，旧值（Web Speech 名称）仍映射为 `local`。
+  - 云端失败回退改为同性别本地声；`startUtterance` 增加 `requestedId`，回退提示的 `fromId` 取本次实际请求的声音（角色路径不再看全局 `state.voiceId`）。保留既有不变量：本地语音不武装看门狗、云端冷启动 6s / 预热后 2.5s、`stop()` 后不补播、显式重新选择清会话内失败记录。
+  - `getRoleVoiceOptions()` 只列 `available && gender ∈ {male,female} && kind ∈ {local,edge}`，排除 `local` 自动与在线项。
+- `js/app.js`：场景页句子 🔊、点击气泡、playLine / playCurrent、playAll → `speakSequence`、复习中心笔记列表台词按钮全部按 `roleKey` 传 options；单词 / 词汇 / 例句 / 句型 / 生词本保持默认语音。`renderSettings()` 重写：默认语音下拉保留已保存但当前不可用的项（不再静默改回 `local`）并加说明；渲染两个角色下拉、禁用态与“已保存不可用 → 当前实际生效值”提示；补齐 change 监听、`onVoicesReady` / I18N 重渲染。
+- `js/i18n.js`：补中英文文案（角色标签、按角色切换说明、不可用 / 加载 / 回退提示）。
+- `README.md`：更新功能与已知限制。
+
+### 自测结果（2026-12-15）
+
+- `cd server && npm test`：**63/63** 通过；`npm run typecheck` / `npm run lint` / `npm run format:check` 全部 exit 0（后端未改、未新增依赖）。
+- 有界面浏览器真实验证（临时库副本 + 临时 profile + 临时端口；跑完清理，未写真实库）：
+  - Chrome（`E:\rte-verify\builder-stage1-chrome.mjs`）：**55/55**。覆盖真实 voices 的 David / Mark / Zira 性别、默认双声、设置持久化、I18N、按角色选声（捕获 `SpeechSynthesisUtterance.voice.name`）、默认语音不受影响、已保存不可用回退、移动端 390×620 设置面板可滚动、无控制台异常。
+  - Chrome 真实 `<audio>`：百度整句请求 **无 Referer**（CDP 中 `Referer: ""`）、响应 200 `audio/mpeg`、真实播放到 `ended`、无回退提示；有道单词同样无 Referer、`audio/mpeg`、播放 `ended`。
+  - Edge（`E:\rte-verify\builder-stage1-edge.mjs`）：**17/17**。edge-female 角色声静默 → 约 6s 看门狗后回退同性别本地女声并 start/end；全局默认故意设为 `edge-male` 时提示 `fromId` 仍是 `edge-female`（设置面板提示同样显示女声）；`stop()` 后不补播；显式重选清失败记录；edge-male 立即 error 时回退本地男声且 `fromId=edge-male`。
+  - Chrome 验收要点：首次无配置默认右侧 David（男）/ 左侧 Zira（女）且不写 localStorage；默认语音切到 baidu / youdao / Zira / edge-female 后默认仍可解析；设置面板两个角色下拉 + 说明，改选后 localStorage 持久化、刷新仍生效、切中英文不丢选项；hotel-check-in 的 guest 行（Mark）与 staff 行（Zira）在句子按钮 / 气泡 / playLine / 连读全部（25 句逐句按 roleKey）/ 笔记列表台词均按角色选声；词汇 🔊 与句型例句仍用默认语音 David；hotel 25 行 / 15 词 / 5 分节、patterns 36 / 10、首页 2 卡 4 tab 基线通过。
+- 真实库 `server/data/app.db` 本次未被写入；临时库 / profile / 端口进程已清理。
+- 备注：自测时读取真实库已是 `user_version = 5`（且存在 `-wal`），与交接写的 4 不一致；本阶段没跑迁移、没写真实库。
+
+### Lead 独立验收（2026-12-15，全部通过）
+
+- **质量门复跑**：`cd server && npm test` **63/63**；`typecheck` / `lint` / `format:check` 全部 exit 0。
+- **Chrome 有界面真实语音**（`E:\rte-verify\lead-stage1-chrome.mjs`）：**33/33**。
+  - 真实 voices 列出 Microsoft David / Mark（男）、Microsoft Zira（女）；首次无配置时右侧/左侧默认解析为两个不同性别的本地具体声，且不写 localStorage。
+  - 设置面板有默认语音 + 我方/对方两个下拉；通过 UI 改选后 localStorage 持久化，重载仍生效。
+  - guest 行 / staff 行在 `Speech.speak(..., { roleKey })`、场景页句子 🔊、点击气泡、连读全部（25 句）中分别使用我方/对方声音；默认 `speak`（单词/例句）仍用全局默认声。
+  - 百度整句：页面带 `same-origin` 后，请求 **无 Referer**、响应 `audio/mpeg`、真实播放到 `ended`、无本地回退；有道单词同样正常。
+  - 基线：首页 2 卡 / 4 tab、hotel 25 行 / 15 词 / 5 分节、patterns 36 / 10；无 JS 异常 / console.error。
+- **Edge 有界面真实云端语音回退**（`E:\rte-verify\lead-stage1-edge.mjs`）：**10/10**。
+  - 云端角色声 `edge-female` 失败 → 回退同性别本地女声；全局默认故意设为 `edge-male` 时，回退提示的 `fromId` 仍是 `edge-female`。
+  - 会话内失败后该侧走本地回退且不覆盖保存值；显式重新选择会清除失败记录；`stop()` 后等 6.5 秒无看门狗补播 / 回退提示。
+- **API-only 回归**（`E:\rte-verify\lead-web-api-only.mjs`）：**24/24**（无 `/data/` 请求、内容接口 200、错误/重试、file:// 提示、词库与页面基线）。
+- **真实库状态确认**：`server/data/app.db` 已是 `user_version = 5`，`content_meta` 记录 hash `6869aa22…`、`imported_at = 2026-12-15T13:38:26Z`（本地 21:38），`users = 0`、场景 2、词典 15000。这是用户本地启动服务时触发的正常迁移/导入，不是本阶段测试污染；本阶段所有验证都只使用库副本。
+
+### 遗留 / 风险 / 阶段 2
+
+- **阶段 2 待做：Kokoro 试点**（以及可能的更多音色）本阶段未开始；未引入任何模型、依赖或后端改动。
+- 角色声音依赖本机语音清单与名称启发式；Windows Chrome / Edge 已实测，其他平台 / 浏览器可能只有一种性别或语音名不在启发式表内（会回退或不进入角色下拉）。
+- 角色下拉按设计不提供 `local` 自动、有道、百度（性别未知或非 Web Speech）；只可选具体本地男 / 女声或 Edge 云端男 / 女声。
+- 云端角色失败后本次会话内该侧直接走本地回退（沿用原 failedVoices 语义）；要再次尝试云端需在设置里重新选择该声音，已保存值不会被覆盖。
+- 百度 / 有道仍是非官方免费接口；本次只解决 Referer 防盗链，没有后端代理 / SLA。
+
+---
+
+## 〇·一、2026-12-15 上一轮改动：JSON 单一内容源 + 启动自动导入 + API-only
 
 用户已拍板并确认的目标（**取代之前所有“静态回退 / 内容真相源 A/B/C 待定”的说法**）：
 
@@ -139,8 +200,9 @@ glossary 24 / glossary_collocations 65 / common_words 279
 
 ### 数据库 `server/data/app.db`（git 忽略）
 
-截至 2026-12-15 本次改动结束时：`user_version = 4`（本次自测未启动 / 迁移真实库），内容与词典均已导入，
-**用户数据全为 0（已清理测试账号）**。下次启动会自动迁移到 005 并按内容 hash 校验 / 导入 `content/`（预期行为）：
+截至 2026-12-15 lead 验收时：`user_version = 5`（用户本地启动服务时已自动迁移 005 并导入内容，
+`content_meta` 记录 hash `6869aa22…`、`imported_at = 2026-12-15T13:38:26Z`），内容与词典均已导入，
+**用户数据全为 0**。启动时会按内容 hash 校验，内容不变则跳过导入：
 
 ```
 categories 3 / scenes 2 / scene_vocabulary 31 / scene_dialogue 57

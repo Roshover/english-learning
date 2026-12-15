@@ -50,6 +50,11 @@
   function getScene(id) { return (window.RTE_SCENES || {})[id]; }
   function categories() { return ((window.RTE_INDEX && window.RTE_INDEX.categories) || []); }
 
+  // 对话台词朗读：按 roleKey 选左右两路角色声音（无 roleKey 时与渲染一致归入左侧）
+  function dialogueSpeakOptions(line) {
+    return line && line.roleKey ? { roleKey: line.roleKey } : { side: 'left' };
+  }
+
   // ---------- 内容加载：只走后端 API（API-only，没有静态回退） ----------
   // 从分类清单里收集去重后的场景 id（保持清单顺序）
   function collectSceneIds(cats) {
@@ -554,14 +559,14 @@
     var enNode = el('div', { class: 'bubble-en' });
     enNode.appendChild(renderClickableEnglish(line.en));
     enNode.appendChild(el('button', { class: 'btn-speak inline', title: '朗读整句',
-      onclick: function (e) { e.stopPropagation(); window.Speech.speak(line.en); } }, ['🔊']));
+      onclick: function (e) { e.stopPropagation(); window.Speech.speak(line.en, null, dialogueSpeakOptions(line)); } }, ['🔊']));
 
     var zhNode = el('div', { class: 'bubble-zh' + (showTranslation ? '' : ' hidden') }, [line.zh]);
 
     return el('div', { class: 'turn ' + side, 'data-index': index }, [
       el('div', { class: 'turn-role' }, [pick(line.role), buildNoteButton(currentScene.id, index)]),
       el('div', { class: 'bubble', onclick: function () {
-        if (player) player.playDialogueIdx(index); else window.Speech.speak(line.en);
+        if (player) player.playDialogueIdx(index); else window.Speech.speak(line.en, null, dialogueSpeakOptions(line));
       } }, [enNode, zhNode])
     ]);
   }
@@ -708,7 +713,7 @@
         } else {
           singlePlaying = false; highlight(di, false); updateLineBtn();
         }
-      });
+      }, dialogueSpeakOptions(scene.dialogue[di]));
     }
     function stopSingle() {
       gen++; singlePlaying = false;
@@ -739,7 +744,12 @@
       playingAll = true;
       playAllBtn.textContent = '⏹ ' + t('stop');
       playAllBtn.classList.add('active');
-      var sentences = playable.map(function (i) { return scene.dialogue[i].en; });
+      var sentences = playable.map(function (i) {
+        var d = scene.dialogue[i];
+        var item = { text: d.en };
+        if (d.roleKey) item.roleKey = d.roleKey; else item.side = 'left';
+        return item;
+      });
       window.Speech.speakSequence(sentences, function (seqIdx) {
         pos = seqIdx;                 // 让“上一句/下一句”从当前进度接续
         highlight(playable[seqIdx], true);
@@ -1219,7 +1229,7 @@
         scene ? el('div', { class: 'nb-scene' }, [(scene.icon || '') + ' ' + pick(scene.title)]) : el('div', { class: 'nb-scene' }, [n.sceneId]),
         line && line.en ? el('div', { class: 'nb-line' }, [
           el('span', { class: 'nb-en' }, [line.en]),
-          el('button', { class: 'btn-speak', title: '朗读', onclick: function () { window.Speech.speak(line.en); } }, ['🔊'])
+          el('button', { class: 'btn-speak', title: '朗读', onclick: function () { window.Speech.speak(line.en, null, dialogueSpeakOptions(line)); } }, ['🔊'])
         ]) : null,
         line && line.zh ? el('div', { class: 'nb-zh' }, [line.zh]) : null,
         el('div', { class: 'nb-note' }, [el('span', { class: 'nb-note-label' }, ['📝 ']), n.text]),
@@ -1289,28 +1299,55 @@
 
   function voiceOptionText(o) {
     var text = pick({ zh: o.zh, en: o.en });
-    if (!o.available) text += pick({ zh: '（不可用）', en: ' (unavailable)' });
+    if (!o.available) text += t('voiceUnavailable');
     return text;
   }
 
-  function renderSettings() {
+  function fmt(template, vars) {
+    return String(template).replace(/\{(\w+)\}/g, function (_, key) {
+      return vars[key] != null ? String(vars[key]) : '';
+    });
+  }
+
+  function findVoiceOption(opts, id) {
+    for (var i = 0; i < opts.length; i++) {
+      if (opts[i].id === id) return opts[i];
+    }
+    return null;
+  }
+
+  // 默认语音下拉：保留旧行为（local 自动永远保留），但已保存的 local:<name> /
+  // 不可用选择也要显示出来，且绝不因为语音清单还没加载完就覆盖 localStorage。
+  function renderDefaultVoiceSelect(opts) {
     var sel = settingsEl('settingsVoice');
     if (!sel) return;
-    var opts = window.Speech.getVoiceOptions();
     clear(sel);
     var cur = window.Speech.getVoiceName();
-    var curValid = false;
+    var curOpt = findVoiceOption(opts, cur);
+    var curListed = false;
     opts.forEach(function (o) {
-      // 本地语音永远保留（不可用时置灰 + 提示）；其它不可用项直接不显示
-      if (!o.available && o.id !== 'local') return;
+      // 本地语音永远保留（不可用时置灰 + 提示）；其它不可用项不显示，但当前保存的那项要显示
+      if (!o.available && o.id !== 'local' && o.id !== cur) return;
       var optEl = el('option', { value: o.id }, [voiceOptionText(o)]);
       if (!o.available) optEl.disabled = true;
-      if (o.id === cur) { optEl.selected = true; curValid = true; }
+      if (o.id === cur) { optEl.selected = true; curListed = true; }
       sel.appendChild(optEl);
     });
-    if (!curValid) {
-      sel.value = 'local';
-      window.Speech.setVoiceName('local');
+    if (!curListed) {
+      var curLabel = window.Speech.getVoiceLabel(cur);
+      var savedOpt = el('option', { value: cur }, [
+        pick({ zh: curLabel.zh, en: curLabel.en }) + t('voiceUnavailable')
+      ]);
+      savedOpt.disabled = true;
+      savedOpt.selected = true;
+      sel.insertBefore(savedOpt, sel.firstChild);
+    }
+    sel.value = cur;
+    var note = settingsEl('settingsVoiceNote');
+    if (note) {
+      var unavailable = !curOpt || !curOpt.available;
+      note.textContent = unavailable ? t('voiceUnavailableNote') : '';
+      note.classList.toggle('hidden', !unavailable);
     }
     var hasLocal = opts.some(function (o) { return o.id === 'local' && o.available; });
     var empty = settingsEl('settingsEmpty');
@@ -1321,6 +1358,79 @@
         en: 'No local system voice on this device; offline playback may be unavailable.',
       });
     }
+  }
+
+  // 对话角色下拉：只列可用且性别明确的本地具体声 / Edge 声；保存的不可用项置灰保留并说明实际生效值
+  function renderRoleVoiceSelect(side, roleOpts) {
+    var sel = settingsEl(side === 'right' ? 'settingsVoiceRight' : 'settingsVoiceLeft');
+    if (!sel) return;
+    var note = settingsEl(side === 'right' ? 'settingsVoiceRightNote' : 'settingsVoiceLeftNote');
+    clear(sel);
+    var stored = window.Speech.getDialogueVoicePreference(side);
+    var effective = window.Speech.getDialogueVoice(side);
+    var availableIds = {};
+    roleOpts.forEach(function (o) {
+      availableIds[o.id] = true;
+      sel.appendChild(el('option', { value: o.id }, [voiceOptionText(o)]));
+    });
+    if (stored && !availableIds[stored]) {
+      var storedLabel = window.Speech.getVoiceLabel(stored);
+      var storedOpt = el('option', { value: stored }, [
+        pick({ zh: storedLabel.zh, en: storedLabel.en }) + t('voiceUnavailable')
+      ]);
+      storedOpt.disabled = true;
+      storedOpt.selected = true;
+      sel.insertBefore(storedOpt, sel.firstChild);
+    }
+    var hasOptions = roleOpts.length > 0;
+    var loading = !window.Speech.getEnglishVoices().length;
+    var noteText = '';
+    if (!hasOptions) {
+      sel.disabled = true;
+      var placeholder = el('option', { value: '' }, [loading ? t('roleVoiceLoading') : t('roleVoiceNoOptions')]);
+      placeholder.disabled = true;
+      placeholder.selected = true;
+      sel.appendChild(placeholder);
+      sel.value = '';
+      if (!loading) noteText = t('roleVoiceNoOptions');
+    } else {
+      sel.disabled = false;
+      if (stored && availableIds[stored]) sel.value = stored;
+      else if (stored) sel.value = stored; // 已保存但当前不可用：置灰显示，不改 localStorage
+      else if (effective && availableIds[effective]) sel.value = effective;
+      else if (effective) {
+        var effLabel = window.Speech.getVoiceLabel(effective);
+        var effOpt = el('option', { value: effective }, [
+          pick({ zh: effLabel.zh, en: effLabel.en }) + t('voiceUnavailable')
+        ]);
+        effOpt.disabled = true;
+        effOpt.selected = true;
+        sel.insertBefore(effOpt, sel.firstChild);
+        sel.value = effective;
+      } else {
+        sel.selectedIndex = 0;
+      }
+      if (stored && effective !== stored) {
+        var fromLabel = window.Speech.getVoiceLabel(stored);
+        var toLabel = window.Speech.getVoiceLabel(effective);
+        noteText = fmt(t('roleVoiceFallbackNote'), {
+          from: pick({ zh: fromLabel.zh, en: fromLabel.en }),
+          to: pick({ zh: toLabel.zh, en: toLabel.en }),
+        });
+      }
+    }
+    if (note) {
+      note.textContent = noteText;
+      note.classList.toggle('hidden', !noteText);
+    }
+  }
+
+  function renderSettings() {
+    var opts = window.Speech.getVoiceOptions();
+    var roleOpts = window.Speech.getRoleVoiceOptions();
+    renderDefaultVoiceSelect(opts);
+    renderRoleVoiceSelect('right', roleOpts);
+    renderRoleVoiceSelect('left', roleOpts);
     var rate = settingsEl('settingsRate');
     var rateVal = settingsEl('settingsRateVal');
     if (rate) {
@@ -1360,6 +1470,19 @@
   if (settingsVoice) {
     settingsVoice.addEventListener('change', function () {
       window.Speech.setVoiceName(settingsVoice.value);
+      renderSettings();
+    });
+  }
+  var settingsVoiceRight = settingsEl('settingsVoiceRight');
+  if (settingsVoiceRight) {
+    settingsVoiceRight.addEventListener('change', function () {
+      if (window.Speech.setDialogueVoice('right', settingsVoiceRight.value)) renderSettings();
+    });
+  }
+  var settingsVoiceLeft = settingsEl('settingsVoiceLeft');
+  if (settingsVoiceLeft) {
+    settingsVoiceLeft.addEventListener('change', function () {
+      if (window.Speech.setDialogueVoice('left', settingsVoiceLeft.value)) renderSettings();
     });
   }
   var settingsRate = settingsEl('settingsRate');

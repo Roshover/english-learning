@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>实战英语 · Real-Talk English</title>
   <meta name="description" content="场景实战式英语学习：真实职场与旅行对话，点句子/单词即可朗读。" />
+  <!-- 跨域音频（有道 / 百度）不要携带本站 Referer：百度对本站 Referer 会返回 200 + 空 HTML 防盗链 -->
+  <meta name="referrer" content="same-origin" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="stylesheet" href="css/style.css" />
 </head>
@@ -83,6 +85,18 @@
         <span data-i18n="voice">语音</span>
         <select id="settingsVoice" class="ctrl-select"></select>
       </label>
+      <p id="settingsVoiceNote" class="settings-hint hidden" role="status"></p>
+      <label class="settings-field">
+        <span data-i18n="roleVoiceRight">对话 · 我方（右侧）</span>
+        <select id="settingsVoiceRight" class="ctrl-select"></select>
+      </label>
+      <p id="settingsVoiceRightNote" class="settings-hint hidden" role="status"></p>
+      <label class="settings-field">
+        <span data-i18n="roleVoiceLeft">对话 · 对方（左侧）</span>
+        <select id="settingsVoiceLeft" class="ctrl-select"></select>
+      </label>
+      <p id="settingsVoiceLeftNote" class="settings-hint hidden" role="status"></p>
+      <p id="settingsRoleHint" class="settings-hint" data-i18n="roleVoiceHint"></p>
       <label class="settings-field">
         <span data-i18n="speed">语速</span>
         <span class="settings-rate">
