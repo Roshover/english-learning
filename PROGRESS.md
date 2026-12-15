@@ -1,9 +1,39 @@
 # 项目进度与交接记录
 
-> 最后更新：2026-12-15（语音阶段 1：对话按角色配音 + 百度 Referer 修复；Kokoro 试点待做，详见第〇节）
+> 最后更新：2026-12-15（语音阶段 1 已上线；Kokoro 本地 TTS 试点已完成，待用户试听后决定是否接入）
 > 分支：`backend`　基于 `81c17f4`；内容源改造与语音阶段 1 均已通过 lead 独立验收（2026-12-15；提交见 git log）
 > 最近 tag：`stage-docs`
 > 这份文件是给「下一次继续做」用的：现状、怎么验证、待办、以及必须由用户拍板的决策。
+
+---
+
+## 最新：Kokoro 本地 TTS 试点（2026-12-15，阶段 2，待用户试听/决策）
+
+- 模型与试点运行时在 `E:\english_project\server\models\`（E 盘、已加入 `.gitignore` 的 `server/models/`，不入库）。
+  C 盘无模型/HuggingFace/npm 缓存写入。
+- **英文主路线**：`kokoro-js@1.2.1` + `@huggingface/transformers@3.8.1` + `Kokoro-82M-v1.0-ONNX`
+  完全离线跑通（`allowRemoteModels=false`，`fetch` 被阻断时 0 次尝试）。
+  注册 28 个英文声音：15 女 / 13 男；样例用 `af_heart`（女）、`am_michael` / `am_puck` / `bm_george`（男）。
+- **本机性能**（i5-12600KF 10C/16T，ORT 默认线程，3 进程 × 3 次中位数）：
+  - fp32：模型+声音 337.9 MiB，模型 ready 922 ms，首次合成 384 ms，
+    3 秒台词约 0.52–0.66 s（RTF 中位 0.185），OS 峰值约 962 MB；单词约 0.32 s。
+  - q8：模型+声音 115.5 MiB，模型 ready 797 ms，首次合成 1012 ms，
+    同句约 1.8–2.2 s（RTF 中位 0.615），OS 峰值约 409 MB。
+  - **同机 fp32 比 q8 快约 3.3 倍**（lead 独立复核：fp32 句 626/674 ms、q8 句 1869/2067 ms，均断网、0 次 fetch）。
+- **中文可选路线**：`@uzen/kokoro-js@1.2.4` + `Kokoro-82M-v1.1-zh-ONNX` fp32，
+  103 个声音（55 中文女 + 45 中文男 + 3 英文女，**无英文男声**），RTF 约 0.17，OS 峰值约 1.17 GB。
+  与英文路线的 transformers 版本不兼容，需独立依赖目录；仅按需接入。
+- 试用样例：
+  - `server\models\_pilot\audition.html`（14 个 WAV 的本地试听页，可在浏览器打开）
+  - `server\models\pilot-samples-fp32\`（英文 fp32，优先听）
+  - `server\models\pilot-samples\`（英文 q8 + 中文样例）
+  - 14 个 WAV 均为 24 kHz/单声道/32-bit float，已通过头/时长/峰值/RMS 校验；
+    三个 ONNX SHA256 与远端一致。
+- 详细报告：`server\models\_pilot\PILOT.md`（本地文件，不入库）。
+- 尚未接入应用：`server/package.json`、lockfile、server/frontend 代码、真实 DB 均未改；
+  当前唯一仓库改动是 `.gitignore` 追加 `server/models/`。
+- 待用户决定：试听后选 fp32（交互优先，内存约 1 GB）还是 q8（体积小/省内存但慢）；
+  确认后再做 `/api/v1/tts`（单例 + 串行/有限并发 + 结果缓存 + 按句切分，接入当前 `kind/gender` 语音注册表）。
 
 ---
 

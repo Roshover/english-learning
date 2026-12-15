@@ -19,3 +19,6 @@ dist/
 *.db-shm
 .npm-cache/
 coverage/
+
+# 本地 TTS 模型与试点运行时（不入库）
+server/models/
