@@ -2,8 +2,9 @@
  * build-dict.mjs — 一次性构建离线词典
  *
  * 作用：下载开源词典 ECDICT（77 万词，含音标+中文+词频+词形变化），
- *       按词频过滤出最常用的一批，生成 ../data/dict-core.js。
- *       App 首次点词时会懒加载这个文件；你不用再手写单词。
+ *       按词频过滤出最常用的一批，生成 ../server/seed/dict-core.js。
+ *       前端不再加载它；由后端 `cd server && npm run import:dict` 导入 SQLite 后经 API 使用。
+ *       你不用再手写单词。
  *
  * 用法（在项目根目录）：
  *     node tools/build-dict.mjs              # 默认取前 15000 高频词
@@ -120,7 +121,7 @@ async function main() {
   const kb = (Buffer.byteLength(out) / 1024).toFixed(0);
   console.log('✓ 生成 ' + path.relative(process.cwd(), OUT));
   console.log('  词条：' + Object.keys(dict).length + '，词形映射：' + Object.keys(forms).length + '，文件：' + kb + 'KB');
-  console.log('  （刷新网页，点对话里的单词即可用新词典）');
+  console.log('  （在 server/ 下执行 npm run import:dict 导入数据库后生效；前端通过 /api/v1/dictionary 查词）');
 }
 
 main().catch((e) => { console.error('✗ 构建失败：', e.message); process.exit(1); });

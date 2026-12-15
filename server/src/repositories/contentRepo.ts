@@ -109,6 +109,33 @@ export interface GlossaryEntryDTO {
   collocations?: CollocationDTO[];
 }
 
+/**
+ * 前端内存词库（GET /api/v1/lexicon）里的一条 glossary 词条。
+ * 字段与旧 window.RTE_GLOSSARY 的条目一致：不额外带 word（key 就是单词）。
+ */
+export interface LexiconGlossaryEntryDTO {
+  phonetic?: string;
+  pos?: string;
+  meaning: Bilingual;
+  collocations?: CollocationDTO[];
+}
+
+/**
+ * GET /api/v1/lexicon 的返回结构：
+ *   glossary: { word: entry }（旧 window.RTE_GLOSSARY 的形态）
+ *   common:   { word: meaningZh }（旧 window.RTE_COMMON 的形态）
+ */
+export interface LexiconDTO {
+  glossary: Record<string, LexiconGlossaryEntryDTO>;
+  common: Record<string, string>;
+}
+
+/** content_meta 表里记录的一次内容导入信息。 */
+export interface ContentMeta {
+  hash: string;
+  importedAt: string;
+}
+
 // ---------- 数据库行处理的小工具 ----------
 
 /** 一行查询结果：列名 → 值。 */
@@ -280,7 +307,7 @@ export function getSceneSummaries(db: DatabaseSync, query: SceneQuery = {}): Sce
 
 /**
  * 取一个完整场景（含全部词汇与对话）。
- * 结构与 data/scenes/<id>.js 里那个对象逐字段一致；找不到返回 null。
+ * 结构与 content/scenes/<id>.json 里那个对象逐字段一致；找不到返回 null。
  */
 export function getSceneById(db: DatabaseSync, id: string): SceneDTO | null {
   const sceneRow = db.prepare('SELECT * FROM scenes WHERE id = ?').get(id);
@@ -384,7 +411,7 @@ function buildDialogueItem(row: Row): DialogueItemDTO {
 
 // ---------- 句型公式 ----------
 
-/** 全部句型，结构与 window.RTE_PATTERNS 一致：{ categories: [{ key, icon, name, patterns }] }。 */
+/** 全部句型，结构与 content/patterns.json 一致：{ categories: [{ key, icon, name, patterns }] }。 */
 export function getPatterns(db: DatabaseSync): PatternsDTO {
   const categoryRows = db.prepare('SELECT * FROM pattern_categories ORDER BY sort, id').all();
   const patternRows = db.prepare('SELECT * FROM patterns ORDER BY sort, id').all();
@@ -495,6 +522,115 @@ export function getGlossary(db: DatabaseSync, word: string): GlossaryEntryDTO | 
   }
 
   return dto;
+}
+
+// ---------- 前端内存词库 ----------
+
+/**
+ * 一次性返回全部 glossary + common 词库（前端启动时加载一次，之后的本地查词都走内存）。
+ * 顺序按 word 升序，方便测试与排查；对象 key 即单词（库内统一小写）。
+ */
+export function getLexicon(db: DatabaseSync): LexiconDTO {
+  const glossaryRows = db.prepare('SELECT * FROM glossary ORDER BY word, id').all();
+  const collocationRows = db
+    .prepare('SELECT * FROM glossary_collocations ORDER BY glossary_id, sort, id')
+    .all();
+
+  const collocationsByGlossary = new Map<number, CollocationDTO[]>();
+  for (const row of collocationRows) {
+    const glossaryId = number(row, 'glossary_id');
+    if (glossaryId === null) {
+      continue;
+    }
+    const collocation: CollocationDTO = { en: text(row, 'en') ?? '' };
+    const zh = text(row, 'zh');
+    if (zh !== null) {
+      collocation.zh = zh;
+    }
+    const list = collocationsByGlossary.get(glossaryId) ?? [];
+    list.push(collocation);
+    collocationsByGlossary.set(glossaryId, list);
+  }
+
+  const glossary: Record<string, LexiconGlossaryEntryDTO> = {};
+  for (const row of glossaryRows) {
+    const word = text(row, 'word');
+    if (word === null) {
+      continue;
+    }
+    const entry: LexiconGlossaryEntryDTO = {
+      meaning: bilingual(text(row, 'meaning_zh'), text(row, 'meaning_en')),
+    };
+
+    const phonetic = text(row, 'phonetic');
+    if (phonetic !== null) {
+      entry.phonetic = phonetic;
+    }
+
+    const pos = text(row, 'pos');
+    if (pos !== null) {
+      entry.pos = pos;
+    }
+
+    const glossaryId = number(row, 'id');
+    if (glossaryId !== null) {
+      const collocations = collocationsByGlossary.get(glossaryId);
+      if (collocations !== undefined && collocations.length > 0) {
+        entry.collocations = collocations;
+      }
+    }
+
+    glossary[word] = entry;
+  }
+
+  const common: Record<string, string> = {};
+  const commonRows = db.prepare('SELECT word, meaning_zh FROM common_words ORDER BY word').all();
+  for (const row of commonRows) {
+    const word = text(row, 'word');
+    const meaningZh = text(row, 'meaning_zh');
+    if (word === null || meaningZh === null) {
+      continue;
+    }
+    common[word] = meaningZh;
+  }
+
+  return { glossary, common };
+}
+
+// ---------- 内容元信息（导入 hash / 导入时间） ----------
+
+const CONTENT_META_KEY = 'content';
+
+/** 读取当前内容元信息；从未成功导入过时返回 undefined。 */
+export function getContentMeta(db: DatabaseSync): ContentMeta | undefined {
+  const row = db
+    .prepare('SELECT hash, imported_at FROM content_meta WHERE key = ?')
+    .get(CONTENT_META_KEY);
+  if (row === undefined) {
+    return undefined;
+  }
+  const hash = text(row, 'hash');
+  const importedAt = text(row, 'imported_at');
+  if (hash === null || importedAt === null) {
+    return undefined;
+  }
+  return { hash, importedAt };
+}
+
+/**
+ * 写入/更新当前内容元信息。应在导入事务内调用，这样补丁失败会一起回滚。
+ * importedAt 默认取当前 UTC 时间（ISO8601 字符串）。
+ */
+export function setContentMeta(
+  db: DatabaseSync,
+  hash: string,
+  importedAt: string = new Date().toISOString()
+): void {
+  db.prepare(
+    `INSERT INTO content_meta (key, hash, imported_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET hash = excluded.hash, imported_at = excluded.imported_at`
+  ).run(CONTENT_META_KEY, hash, importedAt);
 }
 
 // ---------- 调试 / 测试用 ----------

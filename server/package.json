@@ -8,16 +8,17 @@
     "node": ">=22"
   },
   "scripts": {
-    "dev": "tsx watch src/index.ts",
+    "dev": "tsx watch --include ../content src/index.ts",
     "build": "tsc -p tsconfig.json && node scripts/copy-migrations.mjs",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "node --import tsx --test src/app.test.ts src/content.test.ts src/security.test.ts src/dictionary.test.ts src/auth.test.ts src/userData.test.ts src/srs.test.ts src/review.test.ts",
+    "test": "node --import tsx --test src/app.test.ts src/content.test.ts src/content-loader.test.ts src/security.test.ts src/dictionary.test.ts src/auth.test.ts src/userData.test.ts src/srs.test.ts src/review.test.ts",
     "import": "tsx src/scripts/import-content.ts",
-    "import:dict": "tsx src/scripts/import-dict.ts"
+    "import:dict": "tsx src/scripts/import-dict.ts",
+    "check:content": "tsx src/scripts/check-content.ts"
   },
   "dependencies": {
     "express": "^4.21.2"

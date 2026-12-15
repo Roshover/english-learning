@@ -83,7 +83,11 @@
       wordStudySyn: '近义词',
       wordStudyAnt: '反义词',
       wordStudyBack: '返回单词列表',
-      wordStudyNext: '换一个单词'
+      wordStudyNext: '换一个单词',
+      contentErrorTitle: '课程内容加载失败',
+      contentErrorBody: '无法从服务器获取课程内容。请确认后端已启动、内容校验通过，然后点击重试。',
+      contentErrorFile: '当前是通过 file:// 直接打开的页面。请先启动后端，再访问 http://localhost:3000 。',
+      retry: '重试'
     },
     en: {
       brandTitle: 'Real-Talk',
@@ -161,7 +165,11 @@
       wordStudySyn: 'Synonyms',
       wordStudyAnt: 'Antonyms',
       wordStudyBack: 'Back to cards',
-      wordStudyNext: 'Another word'
+      wordStudyNext: 'Another word',
+      contentErrorTitle: 'Failed to load course content',
+      contentErrorBody: 'Could not fetch the course content from the server. Make sure the backend is running and its content passed validation, then try again.',
+      contentErrorFile: 'This page was opened via file://. Start the backend, then open http://localhost:3000.',
+      retry: 'Retry'
     }
   };
 

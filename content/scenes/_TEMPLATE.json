@@ -1,0 +1,59 @@
+{
+  "id": "REPLACE-scene-id",
+  "category": {
+    "zh": "出国旅游",
+    "en": "Travel"
+  },
+  "icon": "💬",
+  "minutes": 8,
+  "level": {
+    "zh": "初中级",
+    "en": "Beginner–Intermediate"
+  },
+  "title": {
+    "zh": "场景标题",
+    "en": "Scene Title"
+  },
+  "scene": {
+    "zh": "用一句话说明这个场景发生在什么情境下。",
+    "en": "One sentence describing the situation of this scene."
+  },
+  "vocabulary": [
+    {
+      "word": "example",
+      "phonetic": "/ɪɡˈzæmpl/",
+      "pos": "n.",
+      "meaning": {
+        "zh": "例子",
+        "en": "a thing that illustrates a rule"
+      },
+      "example": "This is an example sentence."
+    }
+  ],
+  "dialogue": [
+    {
+      "divider": {
+        "zh": "① 开场",
+        "en": "① Opening"
+      }
+    },
+    {
+      "roleKey": "guest",
+      "role": {
+        "zh": "你",
+        "en": "You"
+      },
+      "en": "Hello, this is the first English line.",
+      "zh": "你好，这是第一句英文台词。"
+    },
+    {
+      "roleKey": "staff",
+      "role": {
+        "zh": "对方",
+        "en": "Other"
+      },
+      "en": "Hi! This is the reply from the other side.",
+      "zh": "你好！这是对方的回复。"
+    }
+  ]
+}

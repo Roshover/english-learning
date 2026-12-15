@@ -2,17 +2,16 @@
  * dict.js — 单词查询
  *
  * 两级查询：
- *   1. lookupLocal：只查本地静态数据（场景词汇 → glossary → common-words），同步、即时、不联网；
+ *   1. lookupLocal：只查内存里的词库（场景词汇 → glossary → common-words）。这些词库由
+ *      js/app.js 启动时从后端 /api/v1/lexicon 取回并填入 window.RTE_GLOSSARY / RTE_COMMON，
+ *      同步、即时、不联网；
  *   2. lookup：本地没有再问后端词典服务 /api/v1/dictionary/:word（1.5 万词，含词形还原）。
  *
- * 大词典（原 data/dict-core.js，1.5MB）已迁到服务端，前端不再下载。
+ * 大词典（server/seed/dict-core.js，1.5MB）只存在服务端，前端不再下载。
  * fetchOnline / fetchExample / fetchWordDetail 仍然由浏览器直连第三方词典 API。
  */
 (function () {
   'use strict';
-
-  // randomWords 上一次的数据来源：'api'（后端词典接口）或 'local'（本地小词库降级）
-  var lastRandomSource = 'api';
 
   // 把一个词还原成几个可能的原形，用于匹配词库
   function variants(raw) {
@@ -49,7 +48,7 @@
     return { phonetic: hit[0] || '', meaning: { zh: hit[1] || '' } };
   }
 
-  /** 本地查询（同步、不联网）：场景词汇 → glossary.js → common-words.js。返回统一结构或 null */
+  /** 本地查询（同步、不联网）：场景词汇 → glossary → common-words（均来自 API lexicon）。返回统一结构或 null */
   function lookupLocal(raw, sceneVocab) {
     var vs = variants(raw);
     var glossary = window.RTE_GLOSSARY || {};
@@ -207,90 +206,30 @@
     }).catch(function () { return null; });
   }
 
-  // 专有名词/不适合学习的词的中文释义特征（与后端 /dictionary/random 的过滤规则一致）
-  var PROPER_NOUN_RE = /^[a-z]?\.\s*[一-鿿]*[·•]|人名|地名|姓氏|城市|国家|州名|县名|岛名|山名|河名|湖名|海名|港名|纳粹|王朝|朝代/;
-
-  /** 是否符合「精学单词」候选规则（与旧客户端 randomWords 完全一致） */
-  function isLessonWord(word, zh) {
-    if (!word || word.length < 3 || word.length > 15) return false;
-    if (!/^[a-z]+$/.test(word)) return false;
-    if (PROPER_NOUN_RE.test(zh)) return false;
-    if (/^n\.\s*$/.test(zh) || zh.length < 4) return false;
-    return true;
-  }
-
   /**
-   * 本地降级词池：common-words（279 词）+ glossary（24 词）。
-   * 后端不可用（GitHub Pages / file:// / 断网）时，「精学单词」靠它继续可用。
-   * glossary 的词带音标，common 的没有就不带。
-   */
-  function buildLocalWordPool() {
-    var pool = [];
-    var seen = {};
-    var glossary = window.RTE_GLOSSARY || {};
-    var common = window.RTE_COMMON || {};
-
-    Object.keys(glossary).forEach(function (word) {
-      var entry = glossary[word] || {};
-      var zh = entry.meaning && entry.meaning.zh ? entry.meaning.zh : '';
-      if (seen[word] || !isLessonWord(word, zh)) return;
-      seen[word] = true;
-      var item = { word: word, zh: zh };
-      if (entry.phonetic) item.phonetic = entry.phonetic;
-      pool.push(item);
-    });
-
-    Object.keys(common).forEach(function (word) {
-      var zh = typeof common[word] === 'string' ? common[word] : '';
-      if (seen[word] || !isLessonWord(word, zh)) return;
-      seen[word] = true;
-      pool.push({ word: word, zh: zh });
-    });
-
-    return pool;
-  }
-
-  /** 从本地词池里随机取最多 count 个（Fisher–Yates 洗牌后截取） */
-  function pickLocalWords(count) {
-    var pool = buildLocalWordPool();
-    for (var i = pool.length - 1; i > 0; i--) {
-      var j = Math.floor(Math.random() * (i + 1));
-      var tmp = pool[i];
-      pool[i] = pool[j];
-      pool[j] = tmp;
-    }
-    return pool.slice(0, count);
-  }
-
-  /**
-   * 随机取 N 个适合学习的词。
-   * 先走后端 /api/v1/dictionary/random；接口不可用 / 返回空 / file:// 时
-   * 自动回退到本地 common-words + glossary 词池。
-   * 返回 Promise<[{word, phonetic?, zh}]>，绝不 reject。
-   * 数据来源可通过 window.Dict.lastRandomSource() 读取（'api' | 'local'），供界面提示用。
+   * 随机取 N 个适合学习的词，只走后端 /api/v1/dictionary/random。
+   * 没有离线词池：接口不可用 / 返回空 / file:// 时一律 resolve([])，
+   * 由界面显示空状态（绝不 reject，调用方不用再兜底）。
+   * 返回 Promise<[{word, phonetic?, zh}]>。
    */
   function randomWords(count) {
     var n = count || 4;
 
     if (!window.API || window.API.isProbablyFileProtocol()) {
-      lastRandomSource = 'local';
-      return Promise.resolve(pickLocalWords(n));
+      return Promise.resolve([]);
     }
 
     return window.API.getRandomWords(n).then(function (list) {
       if (!Array.isArray(list) || !list.length) {
-        lastRandomSource = 'local';
-        return pickLocalWords(n);
+        return [];
       }
-      lastRandomSource = 'api';
       return list.map(function (item) {
         var word = { word: item.word, zh: item.translationZh || '' };
         if (item.phonetic) word.phonetic = item.phonetic;
         return word;
       });
     }).catch(function () {
-      lastRandomSource = 'local';
-      return pickLocalWords(n);
+      return [];
     });
   }
 
@@ -300,7 +239,6 @@
     fetchOnline: fetchOnline,
     fetchExample: fetchExample,
     fetchWordDetail: fetchWordDetail,
-    randomWords: randomWords,
-    lastRandomSource: function () { return lastRandomSource; }
+    randomWords: randomWords
   };
 })();

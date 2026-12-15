@@ -11,6 +11,7 @@ import { sendError, sendOk } from '../lib/response.js';
 import {
   getCategories,
   getGlossary,
+  getLexicon,
   getPatterns,
   getSceneById,
   getSceneSummaries,
@@ -61,6 +62,12 @@ export function createContentRouter(db: DatabaseSync): Router {
   // GET /api/v1/patterns
   router.get('/patterns', (_req, res) => {
     sendOk(res, getPatterns(db));
+  });
+
+  // GET /api/v1/lexicon
+  // 一次性返回前端本地查词所需的全部词库（旧 window.RTE_GLOSSARY / RTE_COMMON 的形态）。
+  router.get('/lexicon', (_req, res) => {
+    sendOk(res, getLexicon(db));
   });
 
   // GET /api/v1/glossary/:word（单词大小写不敏感）

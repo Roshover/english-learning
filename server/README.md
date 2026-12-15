@@ -26,9 +26,11 @@
 server/
 ├── src/
 │   ├── app.ts              # createApp(db)：中间件顺序、路由挂载、静态托管、404/错误处理
-│   ├── index.ts            # 进程入口：打开数据库、监听端口、优雅关闭
+│   ├── index.ts            # 进程入口：打开数据库 → 校验/同步内容 → 监听端口 → 优雅关闭
 │   ├── db.ts               # 打开 SQLite、PRAGMA(WAL/外键)、按 user_version 执行迁移
 │   ├── env.ts              # 读取 .env 与环境变量（PORT / DB_PATH / JWT_SECRET）
+│   ├── content/
+│   │   └── loader.ts       # 读取 content/*.json、全量校验、内容 hash（唯一校验规则）
 │   ├── lib/                # 纯工具与业务算法（无 SQL）
 │   │   ├── password.ts     # scrypt 哈希 / 校验（timingSafeEqual）
 │   │   ├── token.ts        # 随机令牌生成、sha256、定长比较、30 天有效期
@@ -39,16 +41,17 @@ server/
 │   ├── middleware/
 │   │   └── auth.ts         # Bearer 令牌校验中间件 + getAuth(res)
 │   ├── repositories/       # 所有常规 SQL 集中在这里（按领域拆文件）
-│   │   ├── contentRepo.ts      # 分类 / 场景 / 句型 / 词库
+│   │   ├── contentRepo.ts      # 分类 / 场景 / 句型 / 词库 / lexicon / content_meta
 │   │   ├── dictionaryRepo.ts   # 词典词条、变形还原、随机词
 │   │   ├── userRepo.ts         # users / sessions
 │   │   ├── userDataRepo.ts     # 生词本 / 笔记 / 偏好
 │   │   └── reviewRepo.ts       # 复习调度 / 复习日志 / 学习进度
 │   ├── routes/             # 路由：只做参数校验 + 调仓库 + 包响应
 │   │   ├── content.ts  dictionary.ts  auth.ts  userData.ts  review.ts
-│   ├── migrations/         # SQL 迁移（001~004，按 user_version 顺序执行）
+│   ├── migrations/         # SQL 迁移（001~005，按 user_version 顺序执行）
 │   └── scripts/            # 导入脚本（可被测试直接调用）
-│       ├── import-content.ts   # data/*.js → SQLite
+│       ├── import-content.ts   # content/*.json → SQLite（含 ensureContentFresh 启动同步）
+│       ├── check-content.ts    # 只校验 content/，不碰数据库（npm run check:content）
 │       └── import-dict.ts      # seed/dict-core.js → SQLite
 ├── scripts/copy-migrations.mjs  # 构建时把 src/migrations/*.sql 复制到 dist/
 ├── seed/dict-core.js       # 词典种子（15000 词条 / 17098 变形，前端不再加载）
@@ -61,37 +64,44 @@ server/
 
 > 说明：常规业务 SQL 都在 `repositories/`；此外 `db.ts` 里有 PRAGMA / `user_version` 相关语句，
 > `scripts/import-*.ts` 里有批量写入与清表的 SQL（导入脚本不属于请求链路）。
+> 课程内容源在仓库根的 `content/`（不属于 `server/`，但后端启动时会读取它；见 [content/README.md](../content/README.md)）。
 
 ---
 
-## 数据库迁移（4 个版本）
+## 数据库迁移（5 个版本）
 
-| 迁移                 | 建了什么                                                                                                                                                                        |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `001_init.sql`       | 内容表：`categories`、`scenes`、`scene_vocabulary`、`scene_dialogue`、`pattern_categories`、`patterns`、`pattern_examples`、`glossary`、`glossary_collocations`、`common_words` |
-| `002_dictionary.sql` | 词典表：`dict_entries`（词条/音标/中文释义）、`dict_forms`（变形 → 原形）                                                                                                       |
-| `003_users.sql`      | 账号表：`users`、`sessions`、`user_wordbook`、`user_notes`、`user_prefs`                                                                                                        |
-| `004_review.sql`     | 复习表：`review_schedule`、`review_log`、`user_progress`                                                                                                                        |
+| 迁移                   | 建了什么                                                                                                                                                                        |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `001_init.sql`         | 内容表：`categories`、`scenes`、`scene_vocabulary`、`scene_dialogue`、`pattern_categories`、`patterns`、`pattern_examples`、`glossary`、`glossary_collocations`、`common_words` |
+| `002_dictionary.sql`   | 词典表：`dict_entries`（词条/音标/中文释义）、`dict_forms`（变形 → 原形）                                                                                                       |
+| `003_users.sql`        | 账号表：`users`、`sessions`、`user_wordbook`、`user_notes`、`user_prefs`                                                                                                        |
+| `004_review.sql`       | 复习表：`review_schedule`、`review_log`、`user_progress`                                                                                                                        |
+| `005_content_meta.sql` | 内容元信息表：`content_meta`（当前内容 hash + 最近导入时间）                                                                                                                    |
 
 迁移用 SQLite 的 `PRAGMA user_version` 记录版本，启动时按文件名顺序补齐未应用的迁移；
-每个迁移在事务里执行，失败回滚。当前版本：`user_version = 4`。
+每个迁移在事务里执行，失败回滚。当前版本：`user_version = 5`。
 
 ---
 
 ## npm 脚本
 
-| 脚本                   | 作用                                                                        |
-| ---------------------- | --------------------------------------------------------------------------- |
-| `npm run dev`          | 开发模式：`tsx watch src/index.ts`，改代码自动重启                          |
-| `npm run build`        | `tsc` 编译到 `dist/`，并把 `src/migrations/*.sql` 复制到 `dist/migrations/` |
-| `npm start`            | 运行编译产物：`node dist/index.js`                                          |
-| `npm run typecheck`    | `tsc --noEmit`（严格模式类型检查）                                          |
-| `npm run lint`         | ESLint（flat config，忽略 `dist/`、`node_modules/`、`seed/`）               |
-| `npm run format`       | Prettier 写入格式化                                                         |
-| `npm run format:check` | Prettier 只检查不修改                                                       |
-| `npm test`             | 运行 8 个测试文件、共 52 条测试（node:test）                                |
-| `npm run import`       | 把 `data/*.js` 的内容导入数据库（幂等：先清内容表再全量写）                 |
-| `npm run import:dict`  | 把 `seed/dict-core.js` 的词典导入数据库（幂等）                             |
+| 脚本                    | 作用                                                                                                             |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `npm run dev`           | 开发模式：`tsx watch --include ../content src/index.ts`，改代码或 `content/` 自动重启（重启即自动校验/导入内容） |
+| `npm run build`         | `tsc` 编译到 `dist/`，并把 `src/migrations/*.sql` 复制到 `dist/migrations/`                                      |
+| `npm start`             | 运行编译产物：`node dist/index.js`                                                                               |
+| `npm run typecheck`     | `tsc --noEmit`（严格模式类型检查）                                                                               |
+| `npm run lint`          | ESLint（flat config，忽略 `dist/`、`node_modules/`、`seed/`）                                                    |
+| `npm run format`        | Prettier 写入格式化                                                                                              |
+| `npm run format:check`  | Prettier 只检查不修改                                                                                            |
+| `npm test`              | 运行 9 个测试文件、共 63 条测试（node:test）                                                                     |
+| `npm run check:content` | 只校验 `content/*.json`（不连接数据库）；有错误退出码 1                                                          |
+| `npm run import`        | 把 `content/*.json` 的内容强制导入数据库（幂等：先清内容表再全量写，并更新 content_meta）                        |
+| `npm run import:dict`   | 把 `seed/dict-core.js` 的词典导入数据库（幂等）                                                                  |
+
+> 正常启动（`npm run dev` / `npm start`）会先执行 `ensureContentFresh`：完整校验 + 计算内容 hash；
+> hash 与 `content_meta` 相同就跳过，不同 / 首次才在事务里重新导入内容表。
+> 校验失败会打印全部错误并以退出码 1 退出，数据库的内容表与用户数据表都不改动。
 
 ---
 
@@ -123,14 +133,15 @@ server/
 
 ### 内容（公开）
 
-| 方法 | 路径                                       | 登录 | 成功                                                  | 主要错误        |
-| ---- | ------------------------------------------ | ---- | ----------------------------------------------------- | --------------- |
-| GET  | `/api/v1/categories`                       | 否   | 200，`data` 为分类数组（含 `sceneIds`、`sceneCount`） | —               |
-| GET  | `/api/v1/scenes?category=<key>&q=<关键词>` | 否   | 200，场景摘要数组                                     | —               |
-| GET  | `/api/v1/scenes/bundle?ids=a,b,c`          | 否   | 200，完整场景数组（顺序按传入 ids，不存在的跳过）     | —               |
-| GET  | `/api/v1/scenes/:id`                       | 否   | 200，完整场景对象                                     | 404 `NOT_FOUND` |
-| GET  | `/api/v1/patterns`                         | 否   | 200，`{categories:[...]}`                             | —               |
-| GET  | `/api/v1/glossary/:word`                   | 否   | 200，词条（音标/词性/释义/搭配）                      | 404 `NOT_FOUND` |
+| 方法 | 路径                                       | 登录 | 成功                                                                    | 主要错误        |
+| ---- | ------------------------------------------ | ---- | ----------------------------------------------------------------------- | --------------- |
+| GET  | `/api/v1/categories`                       | 否   | 200，`data` 为分类数组（含 `sceneIds`、`sceneCount`）                   | —               |
+| GET  | `/api/v1/scenes?category=<key>&q=<关键词>` | 否   | 200，场景摘要数组                                                       | —               |
+| GET  | `/api/v1/scenes/bundle?ids=a,b,c`          | 否   | 200，完整场景数组（顺序按传入 ids，不存在的跳过）                       | —               |
+| GET  | `/api/v1/scenes/:id`                       | 否   | 200，完整场景对象                                                       | 404 `NOT_FOUND` |
+| GET  | `/api/v1/patterns`                         | 否   | 200，`{categories:[...]}`                                               | —               |
+| GET  | `/api/v1/lexicon`                          | 否   | 200，`{glossary:{word:entry}, common:{word:meaningZh}}`（前端内存词库） | —               |
+| GET  | `/api/v1/glossary/:word`                   | 否   | 200，词条（音标/词性/释义/搭配）                                        | 404 `NOT_FOUND` |
 
 ### 词典（公开）
 
@@ -250,19 +261,19 @@ curl.exe -s "http://localhost:3000/api/v1/review/queue?limit=5" -H "Authorizatio
 
 - 默认位置：`server/data/app.db`（连同 `-wal` / `-shm` 文件），已被 `.gitignore` 忽略。
 - 修改 `DB_PATH` 可以换路径（例如测试用临时库）。
-- **重置**（会清空账号/生词/笔记/复习记录，然后从种子重建内容与词典）：
+- **重置**（会清空账号/生词/笔记/复习记录；重启后内容自动重建，词典需再导入一次）：
 
 ```powershell
 # 先停掉服务
 Remove-Item server\data\app.db, server\data\app.db-wal, server\data\app.db-shm -ErrorAction SilentlyContinue
 cd server
-npm run import
-npm run import:dict
-npm run dev
+npm run import:dict  # 会先自动建表（迁移 001~005）并导入词典
+npm run dev          # 或 npm start：启动时自动导入 content/ 内容
 ```
 
-> 等价验证：用 `DB_PATH` 指向一个全新的空文件启动，服务会自动建表（内容为空），
-> 再跑 `npm run import` / `npm run import:dict` 后接口即有数据。
+> 用 `DB_PATH` 指向一个全新的空文件启动时，服务会自动建表并自动导入 `content/` 内容；
+> 词典（`dict_entries` / `dict_forms`）不在启动同步范围内，仍要跑一次 `npm run import:dict` 才会有服务端词典。
+> 启动日志会打印 `[content] 已导入内容（hash ...）`；内容无变化时后续启动打印 `[content] 内容未变化，跳过导入（hash ...）`。
 
 ---
 
@@ -270,6 +281,8 @@ npm run dev
 
 - **私有路径拦截**：静态托管只对外提供前端资源。`/server/**`、`/.git/**`、任何点文件、
   `*.db` 数据库文件、含反斜杠或 `..` 的路径一律返回 404 JSON（含 URL 编码与 Windows 反斜杠绕过）。
+- **内容文件公开**：仓库根的 `content/`（JSON 源与 README）和 `index.html` / `js/` / `css/` 一样由静态托管公开；
+  后端源码、`server/`、依赖与数据库仍被拦截。
 - **密码**：scrypt（N=16384, r=8, p=1，16 字节随机盐，64 字节派生值），存储格式
   `scrypt$16384$8$1$<salt_base64>$<hash_base64>`；校验用 `timingSafeEqual`；库里没有明文。
 - **会话**：32 字节随机令牌（base64url），数据库只存 `sha256(token)` 的 hex；30 天过期；
@@ -284,7 +297,7 @@ npm run dev
 
 ```bash
 cd server
-npm test   # 52 条：内容 / 词典 / 安全路径 / 账号 / 用户数据 / SM-2 算法 / 复习接口
+npm test   # 63 条：内容 / 内容校验与启动同步 / 词典 / 安全路径 / 账号 / 用户数据 / SM-2 算法 / 复习接口
 ```
 
 测试全部使用内存数据库（`:memory:`）或临时库，不会动 `data/app.db`。
@@ -295,5 +308,6 @@ npm test   # 52 条：内容 / 词典 / 安全路径 / 账号 / 用户数据 / S
 
 - **CORS**：当前未开启。前端与后端同源时可正常工作；如果前端单独部署，需要加 CORS 白名单或反向代理。
 - **Postgres**：目前是 SQLite；迁移需改 `src/repositories/`（以及迁移/导入脚本中的 SQL）。
+- **内容后台**：尚未实现；目前新增 / 修改内容靠编辑 `content/*.json`（启动自动校验导入）。
 - **学习进度 / 偏好的前端界面**：后端接口已就绪，前端尚未接入。
 - **在线词典代理与缓存**：目前仍由浏览器直连第三方。

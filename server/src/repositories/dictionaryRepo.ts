@@ -5,7 +5,7 @@
  *   1. dict_entries 精确匹配；
  *   2. dict_forms 查词形变化 → 原形；
  *   3. 用同一套变形规则生成候选，逐个再查一次。
- * 这样服务端返回的结果与「以前前端读 data/dict-core.js」完全同源，避免回归。
+ * 这样服务端返回的结果与「前端以前读 data/dict-core.js（现为 server/seed/dict-core.js）」完全同源，避免回归。
  */
 
 import type { DatabaseSync } from 'node:sqlite';

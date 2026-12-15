@@ -4,7 +4,7 @@
  * 设计目标：
  *   1. 任何异常都通过 Promise reject 返回，绝不往外抛同步异常，调用方永远可以 .catch()；
  *   2. 单请求 1500ms 超时，避免后端不可达时把首屏拖死；
- *   3. file:// 协议下（双击 index.html 打开）直接 reject，不白等超时；
+ *   3. file:// 协议下直接 reject，不白等超时（本项目只通过 http://localhost:3000 访问，没有离线模式）；
  *   4. 只负责「取数据 + 拆信封」，不做任何降级判断（那是 app.js 的事）。
  *
  * 数据来源可配置：在 api.js 之前设置 window.RTE_API_BASE 就能指向别的地址，
@@ -123,6 +123,11 @@
       return request('/api/v1/patterns');
     },
 
+    /** GET /api/v1/lexicon —— 全部词库（glossary + common），前端启动时加载一次 */
+    getLexicon: function () {
+      return request('/api/v1/lexicon');
+    },
+
     /** GET /api/v1/scenes/:id */
     getScene: function (id) {
       return request('/api/v1/scenes/' + encodeURIComponent(String(id)));
@@ -204,7 +209,7 @@
     return new Promise(function (resolve, reject) {
       try {
         if (location.protocol === 'file:') {
-          reject(makeError('离线模式：请使用本地服务器或线上地址', 0, null));
+          reject(makeError('当前是通过 file:// 打开的页面，请改用 http://localhost:3000 访问', 0, null));
           return;
         }
         if (typeof window.fetch !== 'function') {

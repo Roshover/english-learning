@@ -135,8 +135,8 @@ test('正常静态资源仍然可以访问（防止把静态托管改坏）', as
     { path: '/index.html', marker: '<!DOCTYPE html>' },
     { path: '/css/style.css', marker: '实战英语' },
     { path: '/js/app.js', marker: 'use strict' },
-    { path: '/data/scenes-index.js', marker: 'RTE_INDEX' },
-    { path: '/data/scenes/hotel-check-in.js', marker: 'RTE_SCENES' },
+    { path: '/content/scenes-index.json', marker: '"key": "travel"' },
+    { path: '/content/scenes/hotel-check-in.json', marker: '"id": "hotel-check-in"' },
   ];
 
   for (const { path, marker } of cases) {

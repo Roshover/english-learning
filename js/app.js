@@ -21,6 +21,11 @@
   // 当前场景（供单词卡片查词汇用）
   var currentScene = null;
 
+  // 课程内容是否已从后端加载成功 / 加载是否失败（用于错误界面与重试）
+  var contentLoaded = false;
+  var contentLoadFailed = false;
+  var lastContentError = null;
+
   // ---------- 工具 ----------
   function el(tag, attrs, children) {
     var node = document.createElement(tag);
@@ -45,33 +50,7 @@
   function getScene(id) { return (window.RTE_SCENES || {})[id]; }
   function categories() { return ((window.RTE_INDEX && window.RTE_INDEX.categories) || []); }
 
-  // 根据清单(scenes-index.js)里登记的 sceneIds，自动加载 data/scenes/<id>.js
-  // 好处：新增场景无需改 index.html，只要新增文件 + 在清单里登记 id。
-  function loadScenes(done) {
-    var ids = [];
-    categories().forEach(function (c) {
-      (c.sceneIds || []).forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
-    });
-    var pending = ids.length;
-    if (!pending) { done(); return; }
-    ids.forEach(function (id) {
-      if (window.RTE_SCENES && window.RTE_SCENES[id]) { if (--pending === 0) done(); return; }
-      var s = document.createElement('script');
-      s.src = 'data/scenes/' + id + '.js';
-      s.onload = function () { if (--pending === 0) done(); };
-      s.onerror = function () {
-        console.warn('[content] 场景文件缺失或出错，已跳过：data/scenes/' + id + '.js（请检查文件名与清单里的 id 是否一致）');
-        if (--pending === 0) done();
-      };
-      document.head.appendChild(s);
-    });
-  }
-
-  // ---------- 数据来源：优先后端接口，失败则回退静态 data/*.js ----------
-  // 首屏等待上限：接口整体看门狗 2000ms（单个请求另有 1500ms 超时），
-  // 所以最坏情况下也会在 2.5 秒内进入降级路径。
-  var API_BUDGET_MS = 2000;
-
+  // ---------- 内容加载：只走后端 API（API-only，没有静态回退） ----------
   // 从分类清单里收集去重后的场景 id（保持清单顺序）
   function collectSceneIds(cats) {
     var ids = [];
@@ -82,54 +61,105 @@
   }
 
   /**
-   * 加载内容，填充 window.RTE_INDEX / RTE_PATTERNS / RTE_SCENES。
-   *   1) 先试后端接口：分类 → 句型 + 场景（后两者并行）；
-   *   2) 任何一步失败（含超时、分类为空）就整体回退到 data/*.js，静默处理；
-   *   3) 最后把 window.RTE_MODE 标成 'api' / 'static'，再回调。
+   * 加载失败时的明确错误界面（双语 + 重试按钮）。
+   * 错误不静默：同时打印到 console，方便排查后端是否启动 / 内容是否校验通过。
+   */
+  function renderContentError(error) {
+    clear(app);
+    var detail = error && error.message ? String(error.message) : String(error || '');
+    var fileProtocol = !!(window.API && typeof window.API.isProbablyFileProtocol === 'function' && window.API.isProbablyFileProtocol());
+    var box = el('div', { class: 'empty-state load-error' }, [
+      el('div', { class: 'empty-emoji' }, ['⚠️']),
+      el('h2', { class: 'load-error-title' }, [t('contentErrorTitle')]),
+      el('p', {}, [t('contentErrorBody')]),
+      fileProtocol ? el('p', { class: 'load-error-hint' }, [t('contentErrorFile')]) : null,
+      detail ? el('p', { class: 'load-error-detail' }, [detail]) : null,
+      el('div', { class: 'load-error-actions' }, [
+        el('button', {
+          class: 'ctrl-btn primary',
+          type: 'button',
+          onclick: function () { loadContent(function () { router(); }); }
+        }, [t('retry')])
+      ])
+    ]);
+    app.appendChild(box);
+  }
+
+  function showContentError(error) {
+    contentLoaded = false;
+    contentLoadFailed = true;
+    lastContentError = error;
+    window.RTE_MODE = undefined;
+    console.error('[content] 加载课程内容失败：', error);
+    renderContentError(error);
+  }
+
+  /**
+   * 加载内容，全部成功后才填充 window.RTE_INDEX / RTE_PATTERNS / RTE_SCENES /
+   * RTE_GLOSSARY / RTE_COMMON，然后回调。
+   *   1) 并行请求分类、句型、词库（lexicon）；
+   *   2) 按分类里的 sceneIds 取场景 bundle；
+   *   3) 任何一步失败（网络错误、接口失败、分类为空、数据不完整）都显示错误界面，
+   *      不填充任何内容，也不静默降级（已经没有 data/*.js 静态数据）。
    */
   function loadContent(done) {
-    var decided = false;   // 数据来源是否已确定（迟到的接口结果不再生效）
-    var watchdogId = 0;
-
-    function useStatic() {
-      if (decided) return;
-      decided = true;
-      if (watchdogId) { clearTimeout(watchdogId); watchdogId = 0; }
-      window.RTE_MODE = 'static';
-      loadScenes(function () { done(); });
+    if (!window.API || typeof window.API.getCategories !== 'function' ||
+        typeof window.API.getPatterns !== 'function' ||
+        typeof window.API.getScenesBundle !== 'function' ||
+        typeof window.API.getLexicon !== 'function') {
+      showContentError(new Error(pick({ zh: '接口客户端未加载或版本过旧（js/api.js）', en: 'API client is missing or outdated (js/api.js)' })));
+      return;
     }
 
-    function useApi(cats, patterns, scenes) {
-      if (decided) return;
-      decided = true;
-      if (watchdogId) { clearTimeout(watchdogId); watchdogId = 0; }
+    // file:// 下没有任何后端接口；错误界面会额外提示改用 http://localhost:3000
+    if (typeof window.API.isProbablyFileProtocol === 'function' && window.API.isProbablyFileProtocol()) {
+      showContentError(new Error('file://'));
+      return;
+    }
+
+    function finish(cats, patterns, scenes, lexicon) {
       var byId = {};
       scenes.forEach(function (s) { byId[s.id] = s; });
+      var ids = collectSceneIds(cats);
+      var missing = ids.filter(function (id) { return !byId[id]; });
+      if (missing.length) throw new Error('缺少场景：' + missing.join(', '));
+      if (!patterns || !Array.isArray(patterns.categories)) throw new Error('句型数据格式不正确');
+      if (!lexicon || !lexicon.glossary || typeof lexicon.glossary !== 'object' ||
+          !lexicon.common || typeof lexicon.common !== 'object') {
+        throw new Error('词库数据格式不正确');
+      }
       window.RTE_INDEX = { categories: cats };
       window.RTE_PATTERNS = patterns;
       window.RTE_SCENES = byId;
+      window.RTE_GLOSSARY = lexicon.glossary;
+      window.RTE_COMMON = lexicon.common;
       window.RTE_MODE = 'api';
-      console.info('[content] 数据来源：后端接口（' + cats.length + ' 个分类 / ' + scenes.length + ' 个场景）');
+      contentLoaded = true;
+      contentLoadFailed = false;
+      lastContentError = null;
+      console.info('[content] 数据来源：后端接口（' + cats.length + ' 个分类 / ' + scenes.length +
+        ' 个场景 / ' + Object.keys(lexicon.glossary).length + ' 个词库词条）');
       done();
     }
 
-    // file:// 打开（双击 index.html）或 api.js 没加载成功，直接走静态
-    if (!window.API || window.API.isProbablyFileProtocol()) { useStatic(); return; }
-
-    watchdogId = setTimeout(useStatic, API_BUDGET_MS);
-
     try {
-      window.API.getCategories().then(function (cats) {
-        if (!cats || !cats.length) throw new Error('分类为空');
+      Promise.all([
+        window.API.getCategories(),
+        window.API.getPatterns(),
+        window.API.getLexicon()
+      ]).then(function (res) {
+        var cats = res[0];
+        if (!Array.isArray(cats) || !cats.length) throw new Error('分类为空');
         var ids = collectSceneIds(cats);
-        return Promise.all([window.API.getPatterns(), window.API.getScenesBundle(ids)]).then(function (res) {
-          useApi(cats, res[0], res[1]);
+        return window.API.getScenesBundle(ids).then(function (scenes) {
+          if (!Array.isArray(scenes)) throw new Error('场景数据格式不正确');
+          finish(cats, res[1], scenes, res[2]);
         });
-      }).catch(function () {
-        useStatic();   // 静默降级：不打印错误、不弹提示
+      }).catch(function (error) {
+        showContentError(error);
       });
-    } catch (e) {
-      useStatic();
+    } catch (error) {
+      showContentError(error);
     }
   }
 
@@ -296,7 +326,7 @@
         if (wordCardEl !== card) return; // 卡片已关闭或被替换
         clearBody();
         if (!res || (!res.zh && (!res.defs || !res.defs.length))) {
-          body.appendChild(el('div', { class: 'wc-meaning' }, [pick({ zh: '没查到该词，点 🔊 可听发音。（若是双击 file:// 打开则无法联网，请用本地服务器或线上访问）', en: 'Not found. Tap 🔊 to hear it. (Opening via file:// blocks network — use a local server or the hosted site.)' })]));
+          body.appendChild(el('div', { class: 'wc-meaning' }, [pick({ zh: '没查到该词，点 🔊 可听发音。', en: 'Not found. Tap 🔊 to hear it.' })]));
           positionCard();
           return;
         }
@@ -786,7 +816,7 @@
         ]));
         return;
       }
-      wsCards = cards;
+      wsCards = cards || [];
       renderWordCards();
     });
   }
@@ -802,16 +832,21 @@
     var refreshBtn = el('button', { class: 'ctrl-btn primary' }, ['🔄 ' + t('wordStudyRefresh')]);
     refreshBtn.addEventListener('click', function () {
       window.Dict.randomWords(4).then(function (cards) {
-        wsCards = cards;
+        wsCards = cards || [];
         renderWordCards();
       });
     });
     refreshRow.appendChild(refreshBtn);
     area.appendChild(refreshRow);
 
-    // 后端不可用、用本地词库兜底时，给一行轻量提示（复用现成 i18n key）
-    if (window.Dict.lastRandomSource && window.Dict.lastRandomSource() === 'local') {
-      area.appendChild(el('p', { class: 'ws-offline-hint scene-desc' }, [t('wordStudyOffline')]));
+    // 后端取不到词（接口失败或返回空）时显示空状态；不能渲染空网格
+    if (!wsCards.length) {
+      area.appendChild(el('div', { class: 'empty-state' }, [
+        el('div', { class: 'empty-emoji' }, ['📖']),
+        el('p', {}, [t('wordStudyNoDict')])
+      ]));
+      app.appendChild(area);
+      return;
     }
 
     // 4 张卡片
@@ -1203,6 +1238,13 @@
 
   // ---------- 路由 ----------
   function router() {
+    // 内容还没加载成功时不要渲染业务页面：加载中保持空白，失败时显示错误界面（含重试）。
+    // 语言切换等会重新调用 router()，这里要能把错误文案按新语言重画。
+    if (!contentLoaded) {
+      if (contentLoadFailed) renderContentError(lastContentError);
+      return;
+    }
+
     var hash = location.hash || '#/';
     if (player && player.halt) player.halt();  // 先熄火上一个场景的逐句播放器
     window.Speech.stop();
@@ -1392,8 +1434,8 @@
   function authErrorMessage(error) {
     if (location.protocol === 'file:') {
       return pick({
-        zh: '离线模式：请使用本地服务器或线上地址，或继续以游客身份使用。',
-        en: 'Offline mode: use a local server or the hosted site, or keep using the app as a guest.',
+        zh: '当前是通过 file:// 直接打开的页面，请先启动后端并访问 http://localhost:3000。',
+        en: 'This page was opened via file://. Start the backend, then open http://localhost:3000.',
       });
     }
 
@@ -1639,6 +1681,6 @@
   })();
 
   window.I18N.applyStaticText();
-  // 先确定数据来源（后端接口或静态文件），再渲染
+  // 内容只来自后端接口（API-only）；加载失败时显示错误界面与重试按钮，成功后正常渲染
   loadContent(function () { router(); });
 })();

@@ -1,150 +1,130 @@
-# 部署到 GitHub Pages
+# 部署说明
 
-> **先明确局限**：GitHub Pages 只能托管纯静态文件（没有 Node 后端）。在这种模式下：
-> 内容/朗读/点词/生词本/笔记/句型公式可用，但**没有登录、没有跨设备同步、没有服务端词典**，
-> 精学单词只有浏览器本地词池（166 个候选词）。
-> 想用完整功能（账号、15000 词服务端词典、SM-2 复习），见文末 **[部署后端](#部署后端概念步骤)**。
-
-下面两种方式二选一。**方式 A（网页操作，最简单）** 推荐第一次用。
-
----
-
-## 方式 A：网页上传（不用命令行）
-
-1. 打开 https://github.com/new ，仓库名填 `english-learning`，选择 **Public**，点 Create。
-2. 在新仓库页面点 **uploading an existing file**，把 `english-learning` 文件夹里的**所有文件**拖进去，Commit。
-3. 进入仓库 **Settings → Pages**：
-   - Source 选 **Deploy from a branch**
-   - Branch 选 **main** / 目录选 **/(root)**，点 Save。
-4. 等 1–2 分钟，页面顶部会出现网址：
-   `https://roshover.github.io/english-learning/`
+> **部署路线仍待用户决定**（自管服务器 / PaaS 等），本文只记录当前事实与通用 checklist，不替用户选定平台。
+>
+> **先明确当前形态**：项目现在是 **JSON 内容源 + 后端启动自动校验导入 + 前端 API-only**，没有纯静态 / 离线模式。
+> 因此 **GitHub Pages 这种只能托管静态文件的方案不再可用**（前端取不到 `/api/v1` 会显示加载失败界面）。
+> 必须是「后端 + 同源托管前端」的部署方式。
 
 ---
 
-## 方式 B：命令行推送
+## 当前架构（部署时要知道的）
 
-在这个项目文件夹里依次执行（先在 GitHub 上建好空仓库 `english-learning`）：
+- 前端：`index.html` + `js/` + `css/`，零构建，由 Node 后端在仓库根目录同源托管。
+- 后端：Node.js >= 22 + Express + SQLite（内置 `node:sqlite`）。
+- 内容源：仓库根 `content/*.json`。服务启动时自动：
+  1. 读取并**完整校验**所有内容文件；
+  2. 计算内容 hash，与数据库 `content_meta` 比较；
+  3. hash 不同 / 首次 → 在一个事务里导入内容表并更新 `content_meta`；相同 → 跳过；
+  4. 校验失败 → 打印全部错误、退出码 1、**不启动监听**，数据库内容与用户数据不变。
+- 启动同步只动内容表；账号、生词本、笔记、偏好、复习 / 进度等用户数据表完全不参与。
+- 内容 hash 只覆盖真正加载的内容文件（`manifest` / `scenes-index` / 清单引用的场景 / `patterns` / `glossary` / `common-words`），
+  改 `README.md`、`_TEMPLATE.json` 或未登记的场景文件不会触发重新导入。
+- 词典：`server/seed/dict-core.js`（15000 词条 + 17098 变形）**不在启动同步范围内**，需要单独 `npm run import:dict`。
+- 前端只通过 `/api/v1` 取内容；`file://` 打开会提示改用 `http://localhost:3000`。
 
-```bash
-cd ~/english-learning
-git add .
-git commit -m "初始化：实战英语学习网站 + 酒店入住场景"
-git branch -M main
-git remote add origin https://github.com/Roshover/english-learning.git
-git push -u origin main
-```
+### 内容来源表
 
-然后同样到 **Settings → Pages** 里，Source 选 `main` 分支 `/(root)`，Save。
-
----
-
-## 让它显示在你的 GitHub 个人主页
-
-- 网站访问地址：`https://roshover.github.io/english-learning/`
-- 如果想用根地址 `https://roshover.github.io/`，把仓库名改成 `roshover.github.io` 即可。
-- 也可以在你的个人 profile README 里加一个链接指向这个网站。
-
-## 更新网站
-
-以后改了内容，重新执行（方式 B）：
-
-```bash
-cd ~/english-learning
-git add .
-git commit -m "更新内容"
-git push
-```
-
-或（方式 A）在网页上重新上传改动的文件。GitHub Pages 会自动重新发布。
+| 来源 | 怎么进入数据库 | 何时生效 |
+| --- | --- | --- |
+| `content/*.json`（分类 / 场景 / 句型 / 词库 / 常用词） | 服务启动时自动校验 + 按 hash 导入；也可 `npm run import` 强制导入 | 开发模式改 JSON 自动重启；生产模式重启服务即可 |
+| `server/seed/dict-core.js`（服务端大词典） | `cd server && npm run import:dict`（幂等，需手动或初始化脚本执行） | 导入后立即生效 |
+| SQLite 数据库 | 运行时存储（内容 + 词典 + 用户数据） | — |
+| 用户数据（账号 / 生词本 / 笔记 / 偏好 / 复习 / 进度） | 只由用户操作 / 同步写入，**不被任何内容导入清空** | — |
 
 ---
 
-## 部署后端（概念步骤）
+## 1. 需要准备什么
 
-后端是 Node.js 22 + Express + SQLite，**仓库根目录的前端静态文件由后端一并托管**，
-所以最省事的方式是「同源部署」：一个服务同时提供页面和 `/api/v1`。
+- 一台能跑 **Node.js >= 22** 的运行环境（自管主机或 PaaS 均可，具体选型待定）。
+- 一个**持久化磁盘**（SQLite 是单文件数据库），或者改用托管 Postgres（见第 5 节，尚未实现）。
+- 部署时把**整个仓库**都带上：后端要托管根目录的 `index.html`、`css/`、`js/`，启动时还要读取根目录的 `content/`。
+- `server/node_modules` 在部署环境安装即可（按 `package-lock.json` 执行 `npm install`）。
 
-> 下面只写概念步骤与环境变量；具体平台的按钮/配置项请以该平台官方文档为准。
-> 本项目**没有在真实云平台上实测过部署**，请把这里的步骤当作 checklist。
-
-### 1. 需要准备什么
-
-- 一台能跑 **Node.js >= 22** 的运行环境（云主机、Render / Railway / Fly.io 等 PaaS 均可）。
-- 一个**持久化磁盘**（SQLite 是单文件数据库），或者改用托管 Postgres（见第 5 节）。
-- 部署时把**整个仓库**都带上（后端要托管根目录的 `index.html`、`css/`、`js/`、`data/`）。
-
-### 2. 环境变量
+## 2. 环境变量
 
 | 变量 | 是否必需 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `PORT` | 平台通常会注入 | 监听端口，默认 3000 |
 | `DB_PATH` | 建议显式设置 | SQLite 文件路径，例如 `/var/data/app.db`；目录需持久化 |
 | `JWT_SECRET` | **当前不使用** | 认证用不透明令牌 + 数据库会话，不签发 JWT；保留给将来扩展 |
 
-### 3. 构建与首次启动
+## 3. 构建与首次启动
 
 ```bash
 cd server
 npm install          # 按 package-lock.json 安装依赖
 npm run build        # tsc 编译 + 把 src/migrations/*.sql 复制到 dist/migrations
-npm run import       # 首次：把 data/*.js 内容导入数据库
-npm run import:dict  # 首次：把 seed/dict-core.js 词典导入数据库
-npm start            # 生产启动：node dist/index.js
+npm run import:dict  # 首次：把 seed/dict-core.js 词典导入数据库（会先自动建表/迁移）
+npm start            # 生产启动：node dist/index.js；启动时自动校验并导入 content/ 内容
 ```
 
-- 首次启动会自动建表（迁移 001~004）；**不跑两个 import，页面能打开但内容/词典是空的**。
-- 服务启动后会打印监听端口与数据库路径；访问 `http://<主机>:<PORT>/` 即为前端页面。
+- 首次启动会自动建表（迁移 001~005）并导入内容；日志会打印：
+  - `[content] 已导入内容（hash ...）` 或 `[content] 内容未变化，跳过导入（hash ...）`；
+  - `[server] 已启动，监听端口 ...`。
+- **内容校验失败时服务不会监听**：进程打印全部错误并以退出码 1 退出。修好 `content/` 后重启即可。
+- `npm run import` 仍然保留，用于强制重新导入当前内容（它也会更新 `content_meta`）；正常情况下不需要手动执行。
+- 服务启动后访问 `http://<主机>:<PORT>/` 即为前端页面。
 - 健康检查：`GET /healthz` 返回 `{"ok":true}`（可做平台存活探针）。
 
-### 4. SQLite 的注意点
+> 首次部署若只想确认内容源没问题，可以先跑 `cd server && npm run check:content`（只校验，不碰数据库）。
 
-- SQLite 数据在 `DB_PATH` 指向的单个文件里，**容器重建/无持久盘会丢数据**。
-- 记得把 `DB_PATH` 指到持久卷；备份直接复制 `.db` 文件（以及同目录的 `-wal`/`-shm`）。
-- 单实例即可；多实例共享 SQLite 文件不是推荐做法。
+## 4. SQLite 的注意点
 
-### 5. 从 SQLite 迁到托管 Postgres
+- SQLite 数据在 `DB_PATH` 指向的单个文件里，**容器重建 / 无持久盘会丢数据**。
+- 记得把 `DB_PATH` 指到持久卷；备份直接复制 `.db` 文件（以及同目录的 `-wal` / `-shm`）。
+- 单实例即可；多实例共享同一个 SQLite 文件不是推荐做法。
 
-- 所有常规业务 SQL 集中在 `server/src/repositories/`；`db.ts`（连接/迁移）与
+## 5. 从 SQLite 迁到托管 Postgres（尚未实现）
+
+- 所有常规业务 SQL 集中在 `server/src/repositories/`；`db.ts`（连接 / 迁移）与
   `src/scripts/import-*.ts`（导入脚本）里也有 SQL，需要一并改。
 - 迁移文件里没有 `PRAGMA`、`strftime` 这类 SQLite 专有语法，字段类型也只用了 `INTEGER/TEXT/REAL`。
   （`ON CONFLICT ... DO UPDATE` 不是 SQLite 专有语法：它源自 Postgres 9.5，SQLite 3.24 才跟进；
   迁移文件里没用到它，但 `repositories/` 里的 SQL 用了，迁到 Postgres 同样支持。）
-- **但代理主键不能直接照搬**：迁移里的 `id INTEGER PRIMARY KEY` 在 SQLite 下是 rowid 别名、写入时自动自增；
+- **代理主键不能直接照搬**：迁移里的 `id INTEGER PRIMARY KEY` 在 SQLite 下是 rowid 别名、写入时自动自增；
   Postgres 下它**不会自动生成值**，插入会报 `null value in column "id" violates not-null constraint`，
-  需要改成 `GENERATED BY DEFAULT AS IDENTITY`（或 `SERIAL`）。迁移里共有 11 处列定义
+  需要改成 `GENERATED BY DEFAULT AS IDENTITY`（或 `SERIAL`）。迁移 001~004 里共有 11 处列定义
   （`001_init.sql` 8 处、`003_users.sql` 2 处、`004_review.sql` 1 处；`grep INTEGER PRIMARY KEY`
   会数到 12 行，因为 001 的注释里也出现了这个写法）。其中 `user_progress.user_id` 是外键兼主键、
   写入时总是显式给值，不需要改；其余 **10 处自动生成的代理主键**都要改。
+  `005_content_meta.sql` 的 `key TEXT PRIMARY KEY` 不涉及自增，无需改。
 - 另外 `node:sqlite` 的 API 与 `pg` 不同，需要新增数据库驱动依赖并替换连接层；时间字段是 ISO8601 字符串，可直接迁移。
 - 当前项目**没有安装** `pg` 等驱动，这一步属于尚未实现的工作。
 
-### 6. 前端如何指向线上后端（跨域部署时）
+## 6. 前端如何指向线上后端（跨域部署时）
 
-前端默认请求**同源**的 `/api/v1`。如果前端单独部署（例如 GitHub Pages）而后端在另一个域名：
+前端默认请求**同源**的 `/api/v1`。如果前端单独部署（例如静态站点）而后端在另一个域名：
 
-1. 在 `js/api.js` **之前**定义全局变量（例如在 `index.html` 里 `api.js` 之前加一行内联脚本）：
+1. 需要在 `js/api.js` **之前**定义全局变量：
    ```html
    <script>window.RTE_API_BASE = 'https://your-api.example.com';</script>
    <script src="js/api.js"></script>
    ```
 2. **后端需要开启 CORS 白名单** —— ⚠️ **当前后端尚未实现 CORS**（没有 `Access-Control-Allow-Origin` 头）。
-   在补上 CORS 或加一层反向代理之前，前后端跨域部署**不可用**；推荐直接同源部署。
+   在补上 CORS 或加一层反向代理之前，前后端跨域部署**不可用**；推荐同源部署（由后端托管前端）。
 3. 跨域方案需要同时处理 `Authorization` 头的预检请求（`OPTIONS`），这属于待办工作。
+4. 注意：即使修好 CORS，前端仍然需要后端 API 才能加载内容（没有纯静态模式）。
 
-### 7. 更新流程
+## 7. 更新流程
 
-改了内容后：`cd server && npm run import`，然后重启服务。
-改了代码后：`npm run build && npm start`（或平台自动构建）。数据库会被保留（只要 `DB_PATH` 在持久盘上）。
+- 改了内容（`content/*.json`）：
+  - 生产环境：重启服务即可（启动时 hash 变化会自动重新导入）；如果不想重启，可在部署环境执行 `cd server && npm run import`，然后让前端刷新页面（接口读的是数据库）。
+  - 建议改完先跑 `cd server && npm run check:content` 或仓库根 `node tools/check-content.mjs`。
+- 改了代码：`npm run build && npm start`（或平台自动构建）。数据库会被保留（只要 `DB_PATH` 在持久盘上）。
 
 ---
 
-## 附：两种部署形态对比
+## 附：部署形态现状
 
-| | GitHub Pages（纯静态） | 后端托管（全栈） |
-|---|---|---|
-| 登录 / 跨设备同步 | ❌（登录按钮会提示服务不可用） | ✅ |
-| 服务端词典（15000 词） | ❌ | ✅ |
-| 精学单词候选词 | 本地 166 词 | 服务端 15000 词 |
+| | 纯静态托管（GitHub Pages 等） | 后端同源托管 |
+| --- | --- | --- |
+| 当前是否可用 | ❌ **不可用**（前端只走 API，无静态回退） | ✅ 可用 |
+| 登录 / 跨设备同步 | ❌ | ✅ |
+| 服务端词典（15000 词） | ❌ | ✅（需 `npm run import:dict`） |
+| 精学单词 | ❌ | ✅ 服务端随机词 |
 | SM-2 复习 | ❌ | ✅ |
-| 内容来源 | `data/*.js` | SQLite（需 `npm run import`） |
-| 成本 | 免费 | 需要 Node 运行环境 + 持久盘 |
+| 内容来源 | — | `content/*.json`，启动自动校验导入 |
+| 成本 | — | 需要 Node 运行环境 + 持久盘 |
+
+> 平台选型（国内服务器 / 香港服务器 / PaaS）尚未由用户决定，勿在文档里替用户拍板。

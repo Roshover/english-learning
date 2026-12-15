@@ -1,16 +1,108 @@
 # 项目进度与交接记录
 
-> 最后更新：2026-11-30（本地全栈冒烟通过；部署路线待用户选择：A 国内 / B 香港 / C PaaS）
-> 分支：`backend`　HEAD：`ed8590c`　最近 tag：`stage-docs`
+> 最后更新：2026-12-15（内容改为 JSON 单一源 + 启动自动校验导入 + 前端 API-only；部署路线仍待用户选择）
+> 分支：`backend`　基于 `f5db366` 的内容源改造已通过 lead 独立验收（2026-12-15；提交见 git log）
+> 最近 tag：`stage-docs`
 > 这份文件是给「下一次继续做」用的：现状、怎么验证、待办、以及必须由用户拍板的决策。
+
+---
+
+## 〇、2026-12-15 最新改动：JSON 单一内容源 + 启动自动导入 + API-only
+
+用户已拍板并确认的目标（**取代之前所有“静态回退 / 内容真相源 A/B/C 待定”的说法**）：
+
+- **课程内容唯一来源 = `content/*.json`**：`data/*.js` 已整体删除；不再维护任何前端静态数据兼容文件。
+- **放弃离线回退**：没有 `file://` 模式、没有 GitHub Pages 纯静态模式；前端**只通过后端 API** 取内容。
+  仍由 Node 后端同源托管前端，**本次不加 CORS**。
+- **服务启动自动校验导入**：`openDb()` 之后、`createApp()` / `listen` 之前执行 `ensureContentFresh(db)`：
+  加载并完整校验 `content/` → 计算内容 hash → 与 `content_meta` 比较；相同跳过、不同 / 首次才在事务里重新导入。
+  校验失败打印全部错误（文件 + 字段路径 + 中文原因）、退出码 1、不监听、数据库内容与用户数据不变。
+- **内容 hash**：对真正参与加载的文件（manifest、scenes-index、清单引用的场景、patterns、glossary、common-words）
+  按相对路径排序后对「路径 + 原始字节」做 sha256；README / `_TEMPLATE.json` / 未登记文件不计入。
+- **对话行稳定 ID 本次不做**：已发布场景不要重排 / 插入对话行（笔记 / 进度按 `line_index` 存储），文档已写明。
+- **词典维持原样**：`server/seed/dict-core.js` + `npm run import:dict` 不在本次范围。
+
+### 关键文件（本次）
+
+| 文件 | 变化 |
+| --- | --- |
+| `content/**`（新建，替代 `data/`） | manifest / scenes-index / 2 个场景 / 模板 / patterns / glossary / common-words / README，全部 UTF-8 2 空格 JSON |
+| `server/src/content/loader.ts`（新） | 读取 + 全量校验 + stats + hash；抛 `ContentValidationError` |
+| `server/src/migrations/005_content_meta.sql`（新） | `content_meta(key, hash, imported_at)` |
+| `server/src/scripts/import-content.ts` | 改用 loader；保留 `importContent(db, repoRoot?)` / `ImportStats`；新增 `ensureContentFresh` |
+| `server/src/scripts/check-content.ts`（新） | `npm run check:content`，只校验不碰 DB |
+| `tools/check-content.mjs` | 改为调用服务端同一套校验的薄包装（用 `node --import tsx`，Windows 可用） |
+| `server/src/index.ts` | 启动时自动同步内容；校验失败退出码 1 |
+| `server/src/repositories/contentRepo.ts` + `routes/content.ts` | 新增 `GET /api/v1/lexicon`、`getContentMeta/setContentMeta` |
+| `js/app.js` / `js/api.js` / `js/dict.js` / `index.html` / `js/i18n.js` / `css/style.css` | API-only 加载、错误界面 + 重试、移除静态回退 / 本地随机词池 / `lastRandomSource` |
+| `README.md` / `SKILL.md` / `server/README.md` / `DEPLOY.md` / `content/README.md` | 按新事实重写 / 更新 |
+| 测试 | `content.test.ts` 改用 JSON 源并补 lexicon / 迁移 / 用户表；新增 `content-loader.test.ts`；安全测试公开路径改 `content/` |
+
+### 内容计数与保真
+
+转换后与 lead 提供的 `E:\rte-verify\content-baseline\baseline.json` 逐项深比对通过：
+
+```
+categories 3 / scenes 2 / scene_vocabulary 31
+scene_dialogue 57（其中带英文台词的对话行 47，分节标题 10）
+pattern_categories 10 / patterns 36 / pattern_examples 72
+glossary 24 / glossary_collocations 65 / common_words 279
+```
+
+> 注：需求文字里写的「dialogue 行数 57（divider 不计）」与源数据实际不符 —— 实际 **57 是 dialogue 数组总长度（含 10 个 divider）**，
+> 不含 divider 的英文对话行是 **47**（旧导入器 `ImportStats.dialogueLines` 也一直是 47，`scene_dialogue` 表 57 行）。
+> 本次未修改内容来凑数字，验收时请按这个事实核对。
+
+### 自测结果（2026-12-15）
+
+- `cd server && npm test`：**63 条全部通过**（原 52 条 + 新增 11 条；测试全部用内存 / 临时库，未动 `server/data/app.db`）
+- `npm run typecheck` / `npm run lint` / `npm run format:check` / `npm run build`：全部通过
+- `cd server && npm run check:content`、仓库根 `node tools/check-content.mjs`：通过，列出 stats 与 hash（`6869aa22…`）
+- 构建产物 E2E（仓库外临时 DB + 端口 3101）：
+  - 首次启动：`[content] 已导入内容（hash 6869aa22e85a，3 个分类 / 2 个场景）`
+  - 第二次启动：`[content] 内容未变化，跳过导入（hash 6869aa22e85a）`
+  - `/healthz`、`/api/v1/categories`（3）、`/api/v1/scenes`（2）、`/api/v1/patterns`（10 类）、
+    `/api/v1/lexicon`（glossary 24 / common 279）、`/api/v1/glossary/reservation` 全部 200 且 data 正确
+- 真实 `server/data/app.db` 本次未被服务启动 / 测试写入（只做过只读检查），仍为 `user_version = 4`、内容未变；
+  下次启动会按预期自动迁移到 005 并校验 / 导入内容（无需手动 `npm run import`）。
+
+### Lead 独立验收（2026-12-15，全部通过）
+
+- **内容保真**（`E:\rte-verify\verify-content-json.mjs`）：**12/12**。新 `content/*.json` 与转换前快照
+  `E:\rte-verify\content-baseline\baseline.json` 逐项 `deepStrictEqual`；计数与基线一致
+  （分类 3 / 场景 2 / 词汇 31 / 带台词对话行 47 / scene_dialogue 57 / 句型 36 / 例句 72 /
+  glossary 24 / collocations 65 / common 279）；`data/` 已不存在。
+- **质量门**（lead 独立重跑）：`npm test` **63/63**；`npm run typecheck` / `lint` / `format:check` /
+  `build` 全部 exit 0；`node tools/check-content.mjs` 与 `npm run check:content` 通过。
+- **后端 E2E**（`E:\rte-verify\lead-e2e-content.mjs`）：**26/26**。空库启动自动导入；二次启动 hash 相同跳过；
+  修改临时 content 后重启重新导入且用户/生词本保留；非法内容退出码 1、不监听、数据库内容/meta 不变；
+  恢复非法内容后 hash 相同再次跳过；真实库副本 v4 → v5 自动迁移并导入。API 的 categories / patterns /
+  两个场景 / lexicon（glossary + common）与基线逐字段一致。
+- **浏览器 API-only**（`E:\rte-verify\lead-web-api-only.mjs`，Chrome headless CDP）：**24/24**。
+  首页 `RTE_MODE=api`、2 卡片 / 4 tab、无 `/data/` 请求、4 类内容接口全部 200、无 JS 异常；
+  glossary/common 内存查词命中、服务端词典 `resilient` 命中、`randomWords(4)` 只走 API；
+  场景页 hotel 25/15/5、it-dialpad 22/16/5，句型 36/10，精学单词 4 卡；
+  CDP 阻断 `/api/v1/*` 后显示明确错误且 0 卡片，解除阻断点重试恢复；`file://` 显示错误并提示
+  `http://localhost:3000`。
+- **开发监听**（`E:\rte-verify\lead-dev-watch.mjs`）：临时仓库中 `tsx watch --include ../content`
+  在 JSON 改动后日志出现 `Restarting...` 并重新导入，通过。
+- 验收后真实 `server/data/app.db` 仍为 `user_version = 4`、无 `content_meta`、`users = 0`、内容未变。
+
+### 本次之后仍需注意 / 未做
+
+- 内容后台仍未做，但**新增内容不再需要手动 import**：编辑 `content/*.json` 后重启（dev 自动重启）即可。
+- 对话行稳定 ID / 笔记按新索引迁移未做（已发布场景不要重排 / 插入对话行）。
+- 部署路线仍待用户决定；上云时整个仓库（含 `content/`）都要带上，且仍需 `npm run import:dict` 导入词典。
+- lead 已完成独立验收（见上）；真实库仍保持 v4，下次启动时按预期自动迁移 005 + 导入内容。
 
 ---
 
 ## 一、一句话现状
 
 前端（零构建静态 SPA）+ 后端（Node 22 + Express + SQLite）已经跑通全栈闭环：
-内容接口、15000 词服务端词典、注册登录、跨设备同步、SM-2 复习、学习进度接口全部可用，**52 条自动化测试全绿**。
-文档已按实测重写。**剩下的两个阶段：内容后台、部署（部署要用户先开云账号）。**
+内容接口、15000 词服务端词典、注册登录、跨设备同步、SM-2 复习、学习进度接口全部可用，**63 条自动化测试全绿**。
+内容源已改为 `content/*.json` + 启动自动校验导入 + 前端 API-only（2026-12-15，详见第〇节）。
+**剩下的两个阶段：内容后台、部署（部署要用户先开云账号 / 选路线）。**
 
 ---
 
@@ -27,8 +119,11 @@
 | `stage-5a` | SM-2 复习调度 + 复习日志 + 学习进度后端（迁移 004） |
 | `stage-5b` | 复习界面状态机 + 登录态恢复时拉取服务端数据 |
 | `stage-docs` | README 重写、新建 `server/README.md`、SKILL.md 补「改完必须 import」、DEPLOY.md 补后端与 CORS 缺口 |
+| 本次（2026-12-15，lead 验收通过） | `content/*.json` 单一内容源（删 `data/`）+ 启动自动校验导入（迁移 005）+ 前端 API-only + `/api/v1/lexicon` + 校验器/文档/测试更新 |
 
-与 `main` 的总体差异：**60 个文件，+11350 / −196**。未 push。
+> 上面 `stage-3`「连不上就静默回退 `data/*.js`」与 `stage-1` 的 `data/` 目录是历史事实，已于 2026-12-15 被第〇节的方案取代。
+
+与 `main` 的总体差异（`stage-docs` 时点）：**60 个文件，+11350 / −196**。未 push。
 
 文档阶段一共 3 个 commit：
 
@@ -44,7 +139,8 @@
 
 ### 数据库 `server/data/app.db`（git 忽略）
 
-`user_version = 4`，内容与词典均已导入，**用户数据全为 0（已清理测试账号）**：
+截至 2026-12-15 本次改动结束时：`user_version = 4`（本次自测未启动 / 迁移真实库），内容与词典均已导入，
+**用户数据全为 0（已清理测试账号）**。下次启动会自动迁移到 005 并按内容 hash 校验 / 导入 `content/`（预期行为）：
 
 ```
 categories 3 / scenes 2 / scene_vocabulary 31 / scene_dialogue 57
@@ -58,7 +154,7 @@ users 0 / sessions 0 / 生词本 / 笔记 / 偏好 / 复习 / 进度 全 0
 
 ```bash
 cd server
-npm run dev        # 开发模式，http://localhost:3000
+npm run dev        # 开发模式，http://localhost:3000；启动自动校验/导入 content/
 # 或 npm run build && npm start
 ```
 
@@ -66,7 +162,8 @@ npm run dev        # 开发模式，http://localhost:3000
 
 ```bash
 cd server
-npm test               # 52 条
+npm test               # 63 条
+npm run check:content  # 只校验 content/，不碰数据库
 npm run typecheck
 npm run lint
 npm run format:check
@@ -74,6 +171,8 @@ cd .. && node tools/check-content.mjs
 ```
 
 ### 前端渲染基线（改了前端必须重合，否则是回归）
+
+> 本次（2026-12-15）内容 JSON 与旧数据逐项一致，所以下面的内容基线不变；但加载路径已改为纯 API，不再有 `data/*.js`。
 
 - 首页：`.scene-card` = 2、`.tab` = 4，标题含「酒店入住 & 前台沟通」「产品评审：拨号盘搜索功能」
 - `#/scene/hotel-check-in`：词汇 15 / 对话行 25 / 分节 5
@@ -95,41 +194,61 @@ cd .. && node tools/check-content.mjs
 |---|---|
 | `verify-docs.mjs` | 照 `server/README.md` 逐条打 58 项接口/错误码/边界，自带临时库、跑完自删 |
 | `verify-count.mjs` | `count` / `limit` 夹取行为 13 组边界 |
-| `count-pool.mjs` | 复算离线「精学单词」候选词池总数 |
+| `count-pool.mjs` | 复算离线「精学单词」候选词池总数（**历史**：本地词池已在 2026-12-15 移除） |
 | `check-paths.mjs` | 把文档里提到的项目路径逐个 `existsSync` |
 | `accept-slow-local.mjs` | Chrome：慢启动（1300ms 打桩）本地语音不许被看门狗误杀；连读/stop/语音清单 14 项 |
 | `accept-cloud-fallback.mjs` | Edge（有 46 条真实云端语音）：云端语音静默 → 1.2s 回退本地并出声；黑名单；stop 不补播 13 项 |
 | `probe-ui-selects.mjs` | 查语音下拉状态（默认项/选中项/标注）与真实点击是否命中 |
 | `probe-sentence-click.mjs` | 点句子（非单词区）是否朗读、点单词是否只弹释义 |
 | `clean-db.mjs` | 删掉真实库里残留的测试账号（`@example.com` / `@test.dsh`） |
+| `verify-content-json.mjs` | 新 `content/*.json` 与转换前 `baseline.json` 逐项深比对 12 项 |
+| `lead-e2e-content.mjs` | 后端 E2E：自动导入/跳过/重导/非法内容/旧库升级 26 项 |
+| `lead-web-api-only.mjs` | Chrome headless API-only：渲染基线、词库、阻断重试、`file://` 24 项 |
+| `lead-dev-watch.mjs` | 验证 `tsx watch --include ../content` 改 JSON 自动重启并重新导入 |
 
 ---
 
 ## 四、已知缺口（按优先级）
 
 1. **CORS 未实现** —— 前端与后端必须同源。跨域部署（GitHub Pages + 远端后端）在补 CORS 或反向代理前**不可用**。这是部署阶段必须先解决的。
-2. **内容后台没有** —— 加内容仍靠手改 `data/*.js` + `npm run import`。
+   （另外前端已 API-only，**纯静态 GitHub Pages 不再可用**，即使补 CORS 也仍需后端提供 API。）
+2. **内容后台没有** —— 加内容仍靠手改 `content/*.json`；但**不再需要手动 import**：服务启动自动校验并按 hash 导入（dev 模式改 JSON 自动重启）。
 3. **学习进度 / 偏好的前端界面未接** —— 后端 `GET/POST /api/v1/progress`、`GET/PUT /api/v1/prefs` 已就绪，前端没接。
 4. **找回密码 / 邮箱验证 / 刷新令牌** 未做。
-5. **Postgres 迁移**未做：迁移里 11 处 `INTEGER PRIMARY KEY` 迁到 Postgres 要改成 `GENERATED BY DEFAULT AS IDENTITY`（其中 `user_progress.user_id` 是外键兼主键、始终显式给值，不用改）；`db.ts` 与 `import-*.ts` 里也有 SQL 要改。
+5. **Postgres 迁移**未做：迁移里 11 处 `INTEGER PRIMARY KEY` 迁到 Postgres 要改成 `GENERATED BY DEFAULT AS IDENTITY`（其中 `user_progress.user_id` 是外键兼主键、始终显式给值，不用改；005 的 `content_meta.key TEXT PRIMARY KEY` 也不涉及）；`db.ts` 与 `import-*.ts` 里也有 SQL 要改。
 6. 限流是**进程内存**实现，多实例会各算各的。
+7. **对话行稳定 ID / 笔记迁移**未做：笔记与进度按 `line_index`（`dialogue` 数组下标，含 divider）存储；已发布场景暂不要重排 / 插入对话行。
 
 ---
 
-## 五、下次开工前必须先问用户的决策
+## 五、决策记录与下次开工前要问的事
 
-**内容后台的「真相源」选哪种？**（用户 2026-11-15 暂停在这里，尚未选择）
+### 5.1 已决策（2026-12-15）：内容真相源
 
-| 选项 | 含义 | 代价 |
-|---|---|---|
-| **A（我推荐）** | DB 是唯一真相；新增 `npm run export` 把 DB 内容重新生成 `data/*.js`；给 `npm run import` 加防覆盖保护 | 要写导出脚本 + import 守卫。每个真实项目都会踩的「种子数据 vs 运行数据」坑，教学价值最高 |
-| B | 后台直接改写 `data/*.js` 源文件再自动 import | 立即可见于纯静态模式，但等于程序改自己的源码，是反模式 |
-| C | 先不做后台，先做部署（**需要用户的云账号**，我无法自动推进） | 上线最快，但要用户提供 Render/Railway 等账号 |
+用户已确认并落地的方案：**`content/*.json` 单一内容源 + 服务端启动自动校验导入 + 前端 API-only**；
+放弃离线回退（不再维护 `data/*.js` / 前端兼容数据 / `file://` 模式）；不按发布版本拆 v1/v2 文件，
+版本 = `manifest.schemaVersion` + 内容 hash，历史交给 git；对话行稳定 ID 本次不做。
+词典 `server/seed/dict-core.js` 与 `npm run import:dict` 保持原样。
 
-不管选哪个，内容后台建议拆两阶段：
+> 以下是 2026-11-15 暂停时的旧选项，**已作废，仅作历史记录**（其中 A/B 都基于“`data/*.js` 是静态内容 + DB 是真相”的旧前提）：
+>
+> | 选项 | 含义 | 代价 |
+> |---|---|---|
+> | **A（当时推荐）** | DB 是唯一真相；新增 `npm run export` 把 DB 内容重新生成 `data/*.js`；给 `npm run import` 加防覆盖保护 | 要写导出脚本 + import 守卫 |
+> | B | 后台直接改写 `data/*.js` 源文件再自动 import | 等于程序改自己的源码，是反模式 |
+> | C | 先不做后台，先做部署（**需要用户的云账号**，我无法自动推进） | 上线最快，但要用户提供 Render/Railway 等账号 |
 
-- **7a（后端）**：迁移 005 给 users 加 `role`；`requireAdmin` 中间件；`/api/v1/admin/scenes` 的增删改查（整场景事务性替换：删旧 vocab/dialogue 再重插）；服务端内容校验（把 `tools/check-content.mjs` 的规则搬到 TS）。
+### 5.2 如果以后做内容后台（建议拆两阶段）
+
+- **7a（后端）**：新增迁移 **006** 给 users 加 `role`（注意 005 已被 `content_meta` 占用）；`requireAdmin` 中间件；
+  `/api/v1/admin/scenes` 的增删改查（整场景事务性替换：删旧 vocab/dialogue 再重插）；
+  校验复用 `server/src/content/loader.ts`（不要另写一套规则）；若后台直接写 `content/*.json`，需同时更新内容 hash / `content_meta` 触发前端刷新。
 - **7b（前端）**：`#/admin` 路由，仅 admin 可见；场景列表 → 元信息表单 → 词汇行表 → 对话行表 → 保存/校验提示。
+
+### 5.3 仍需要用户拍板
+
+- **部署路线**（自管服务器 / PaaS / 其它）—— 见第九节；在用户选定前不要擅自部署。
+- 是否要做对话行稳定 ID（目前明确不做；若要做需同时迁移用户笔记 / 进度）。
 
 ---
 
@@ -141,12 +260,14 @@ cd .. && node tools/check-content.mjs
 - **`Page.navigate` 到 `#/hash` 是同文档导航**，不会重新执行 `restore()`；要测登录态恢复必须硬刷新（加 `?t=<时间戳>`）。
 - **`node:http` 拒绝带空格/反斜杠的路径**（`ERR_UNESCAPED_CHARACTERS`），测路径穿越要用裸 socket。
 - **`offsetParent` 对 `position:fixed` 元素是 null**（判断可见性别用它）。
-- 文档里「离线词池 177 词」是我早期口算错了，**实测是 166**（glossary 24 → 过滤后 23；common-words 279 → 过滤去重后 143）。原因见 `js/dict.js` 的 `isLessonWord`：词长 3~15、纯小写、中文释义 ≥4 字、排除专有名词，所以 `go`/`need`/`want` 这类被排除。文档已按 166 写。
+- （**历史，已过时**）离线词池 166 词：曾按 `js/dict.js` 的 `isLessonWord` 过滤 glossary/common 得到。2026-12-15 起前端放弃离线回退、`randomWords` 只走 `/api/v1/dictionary/random`，本地词池（`buildLocalWordPool/pickLocalWords/isLessonWord`）已删除，这条不再适用。
 - `ON CONFLICT ... DO UPDATE` **不是** SQLite 专有语法（源自 Postgres 9.5，SQLite 3.24 才跟进）；仓库里它只在 `repositories/`（`reviewRepo.ts` 2 处、`userDataRepo.ts` 3 处），迁移文件里一处都没有。
 
 ---
 
 ## 七、朗读静音 bug（2026-11-30 已修，3 个 commit）
+
+> 历史记录。2026-12-15 起前端已不再支持 `file://` / 双击打开；朗读相关修复仍有效，但请通过 `http://localhost:3000` 访问。
 
 用户报「双击 index.html 点朗读没声音」。**与后端无关**：朗读 100% 在浏览器里由 `speechSynthesis` 合成，`js/speech.js` 没有任何网络请求。
 
@@ -235,9 +356,12 @@ cd .. && node tools/check-content.mjs
 
 ---
 
-## 九、部署（未开始，2026-11-30 停在这里等你决定）
+## 九、部署（未开始，路线仍待用户决定；以下含 2026-11-30 的评估记录）
 
 ### 9.1 本地全栈已冒烟通过（10/10）
+
+> 以下为 **2026-11-30 的历史验收记录**。2026-12-15 起内容源改为 `content/*.json` + 启动自动导入、前端 API-only、
+> `js/dict.js` 的 `lastRandomSource` 已移除；记录里除内容来源外的功能结论仍可参考。
 
 用 `E:\rte-verify\smoke-fullstack.mjs`（数据库副本，不污染真实库）跑完：
 
@@ -254,7 +378,8 @@ cd .. && node tools/check-content.mjs
 所以**把整个仓库部署到服务器、由后端一起托管前端**，就是同源，**零代码改动、不需要 CORS**。
 只有"前端放 GitHub Pages + 后端放别处"才需要补 CORS + `RTE_API_BASE`，那是额外一轮开发，**不建议作为第一步**。
 
-`import-content.ts` 的 `REPO_ROOT = ../../..` 在 dev/prod 两种布局下也都指向仓库根 —— 部署时必须把整个仓库（含 `data/`）都带上。
+内容加载器的 `REPO_ROOT = ../../..`（`server/src/content/loader.ts`，dev/prod 同深度）在两种布局下都指向仓库根 ——
+部署时必须把整个仓库（含 `content/`）都带上；服务启动会自动校验并按 hash 导入内容，`npm run import` 只用于强制重导。
 
 ### 9.3 各平台可达性实测（本机，2026-11-30）
 
@@ -304,7 +429,8 @@ git push -u origin backend
 
 - **A/B 自管服务器**：需要一份逐条命令清单（装 Node 22 → 构建 → `DB_PATH` 指持久盘 → systemd/pm2 守护 → nginx 反代 → 每日备份 → 健康检查）。**尚未编写**。
 - **C PaaS**：需要构建/启动命令 + 环境变量 + "数据会丢"的规避方案。**尚未编写**。
-- 无论哪条：`npm run import` + `npm run import:dict` 要在部署流程里跑一次，否则内容为空。
+- 无论哪条：`content/` 内容会在服务启动时自动校验导入（**不需要先跑 `npm run import`**）；
+  `npm run import:dict` 仍需在部署流程里跑一次，否则服务端词典为空（见 DEPLOY.md 第 3 节）。
 
 ---
 

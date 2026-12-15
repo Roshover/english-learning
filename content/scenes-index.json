@@ -1,0 +1,47 @@
+{
+  "categories": [
+    {
+      "key": "travel",
+      "name": {
+        "zh": "出国旅游",
+        "en": "Travel"
+      },
+      "icon": "✈️",
+      "desc": {
+        "zh": "交通、酒店、餐厅……出行全流程实用对话",
+        "en": "Transport, hotels, restaurants — real travel dialogues"
+      },
+      "sceneIds": [
+        "hotel-check-in"
+      ]
+    },
+    {
+      "key": "it",
+      "name": {
+        "zh": "IT / 职场",
+        "en": "IT / Workplace"
+      },
+      "icon": "💼",
+      "desc": {
+        "zh": "PM、设计、开发围绕产品需求的协作对话",
+        "en": "PM, design & dev collaborating on a product"
+      },
+      "sceneIds": [
+        "it-dialpad-search"
+      ]
+    },
+    {
+      "key": "daily",
+      "name": {
+        "zh": "日常生活",
+        "en": "Daily Life"
+      },
+      "icon": "🍽️",
+      "desc": {
+        "zh": "点餐、购物、看病等日常场景",
+        "en": "Ordering food, shopping, and more"
+      },
+      "sceneIds": []
+    }
+  ]
+}

@@ -1,23 +1,22 @@
 # 实战英语 · Real-Talk English
 
 在真实场景里练英语：每个场景先过专业词汇，再逐句对话；**点句子或单词即可朗读**。
-现在是**前后端分离**项目：前端仍是零构建的静态 SPA（`index.html` + `js/` + `css/`），
+前端是零构建的静态 SPA（`index.html` + `js/` + `css/`），由后端同源托管；
 后端是 Node.js + Express + SQLite，提供内容、词典、账号、跨设备同步与 SM-2 复习。
 
 > 只想看后端怎么跑、接口有哪些？见 [server/README.md](server/README.md)。
-> 想部署？见 [DEPLOY.md](DEPLOY.md)。想补学习内容？见 [SKILL.md](SKILL.md)。
+> 想部署？见 [DEPLOY.md](DEPLOY.md)。想补学习内容？见 [SKILL.md](SKILL.md) / [content/README.md](content/README.md)。
 
 ---
 
-## 两种运行模式（先看这个，最容易困惑）
+## 运行方式（API-only，没有离线模式）
 
-| 模式 | 怎么打开 | 能用到什么 |
-|---|---|---|
-| **纯静态** | 双击 `index.html`，或托管在 GitHub Pages | 场景/词汇/对话/朗读、点词查释义（本地词库 + 在线词典兜底）、生词本与笔记（localStorage）、句型公式、精学单词（**仅本地 166 词**）。**无法登录**（点登录会提示连不上账号服务）、没有服务端词典、没有跨设备同步、没有 SM-2 复习。 |
-| **全栈** | 启动后端，访问 `http://localhost:3000` | 上表全部功能，外加：服务端词典（**15000 词条 / 17098 变形**）、注册登录、跨设备同步（服务端 SQLite）、SM-2 复习调度与复习界面、学习进度接口。 |
+本项目现在**只有一种运行方式**：启动后端，访问 **http://localhost:3000**。
 
-纯静态模式是刻意保留的降级路径：页面加载时先尝试后端接口，**连不上就自动回退到 `data/*.js`**，
-所以同一个 `index.html` 既能双击打开，也能在后端下跑全栈。降级是静默的，不会弹错误。
+- 课程内容（分类 / 场景 / 句型 / 词库）只存在 `content/*.json` 里，由后端启动时**自动校验并导入** SQLite；
+- 前端启动后只通过 `/api/v1` 接口取内容，**没有静态降级**，也没有 `data/*.js` 兼容文件；
+- 因此双击 `index.html`（`file://`）不可用：页面会显示错误提示，要求改用 `http://localhost:3000`；
+- 后端与前端同源托管，**目前不开启 CORS**（没有跨域部署方案）。
 
 ---
 
@@ -28,19 +27,22 @@
 ```bash
 cd server
 npm install
-npm run import        # 把 data/*.js 的内容导入数据库（分类/场景/词汇/句型/词库）
-npm run import:dict   # 把 server/seed/dict-core.js 的词典导入数据库（15000 词）
+npm run import:dict   # 把 server/seed/dict-core.js 的词典导入数据库（15000 词；只需做一次）
 npm run dev           # 开发模式（tsx watch），监听 http://localhost:3000
 ```
 
-然后浏览器打开 **http://localhost:3000**（不要用 `file://`，那样拿到的是纯静态模式）。
+然后浏览器打开 **http://localhost:3000**。
 
 几点说明（均已实测）：
 
-- 第一次启动会自动建表（迁移 001~004），但内容表是空的 —— **不跑 `npm run import` 时 `/api/v1/categories` 返回 `data: []`**。
-- 想跑编译后的版本：`npm run build && npm start`。
-- 只想看纯静态版：直接双击 `index.html`。朗读建议用 Chrome / Edge / Safari。
-- 数据库文件默认在 `server/data/app.db`（已被 `.gitignore` 忽略），删掉重跑 import 即可重建。
+- 启动时会自动建表（迁移 001~005），并读取 `content/` 校验内容：
+  - 首次启动 / 内容有变化：自动导入内容表，日志打印 `[content] 已导入内容（hash ...）`；
+  - 内容 hash 没变：跳过导入，日志打印 `[content] 内容未变化，跳过导入（hash ...）`；
+  - 内容校验失败：打印全部错误并以退出码 1 退出，**不启动监听**，数据库里的内容与用户数据保持不动。
+- **词典仍需单独导入**：`content/` 只管课程内容；`server/seed/dict-core.js` 用 `npm run import:dict` 导入（幂等）。
+- 想跑编译后的版本：`npm run build && npm start`（改动 `content/` 后需重启服务才会重新导入）。
+- 数据库文件默认在 `server/data/app.db`（已被 `.gitignore` 忽略）；删掉后重启即可自动重建内容，词典再跑一次 `npm run import:dict`。
+- 前端界面与错误提示均为中英双语；朗读建议用 Chrome / Edge / Safari。
 
 ---
 
@@ -48,17 +50,17 @@ npm run dev           # 开发模式（tsx watch），监听 http://localhost:30
 
 ### 已实现
 
-- 📂 **分类场景**：3 个分类（出国旅游 / IT·职场 / 日常生活）、2 个示例场景，可数据驱动扩展
+- 📂 **分类场景**：3 个分类（出国旅游 / IT·职场 / 日常生活）、2 个示例场景，可由 `content/` 数据驱动扩展
 - 📘 **词汇预习**：音标、词性、双语释义、例句
 - 💬 **情景对话**：中英对照、气泡式角色对话、分节标题
 - 🔊 **点击朗读**：整句 / 单词 / 逐句连读（浏览器原生 Web Speech API，无需 key）
-- 🃏 **点词看释义**：本地词库 → 服务端词典（全栈模式）→ 在线词典兜底
+- 🃏 **点词看释义**：API 词库（场景词汇 / glossary / common）→ 服务端词典 → 在线词典兜底
 - 🧩 **句型公式**：10 个分类 / 36 条句型 / 72 个例句
 - ⭐ **生词本**、📝 **逐句笔记**：未登录存 localStorage；登录后本地优先 + 后台同步
 - 👤 **账号**：注册 / 登录 / 登出 / 恢复登录态；scrypt 密码哈希 + 不透明会话令牌
 - 🔄 **跨设备同步**：登录后与服务端双向合并（新设备能把数据拉回来）
 - 🧠 **SM-2 复习**：复习队列、4 档评分、复习统计；答错的词本轮末尾再练一次
-- 🌐 **中英界面切换**、⚙️ 语速/中文显示开关、🌗 深色模式、移动端自适应
+- 🌐 **中英界面切换**、⚙️ 语速 / 语音 / 口音全局设置、🌗 深色模式、移动端自适应
 
 ### 未实现 / 待办
 
@@ -68,7 +70,8 @@ npm run dev           # 开发模式（tsx watch），监听 http://localhost:30
 - ⏳ **CORS**：后端目前**没有**开启跨域；前端与后端需同源（或由反向代理转发）
 - ⏳ **找回密码 / 邮箱验证 / 刷新令牌**：未做
 - ⏳ **在线词典 / 例句的服务端代理与缓存**：仍由浏览器直连第三方
-- ⏳ **内容后台**：新增内容仍靠编辑 `data/*.js` + 跑导入脚本
+- ⏳ **内容后台**：新增内容靠编辑 `content/*.json`（启动自动校验导入，不再需要手动跑 import）；可视化后台未做
+- ⏳ **对话行稳定 ID / 笔记迁移**：暂未做，已发布场景不要重排 / 插入对话行（见下）
 
 ---
 
@@ -76,51 +79,59 @@ npm run dev           # 开发模式（tsx watch），监听 http://localhost:30
 
 ```
 english-project/
-├── index.html              # 前端入口（hash 路由 SPA）
+├── index.html              # 前端入口（hash 路由 SPA；只通过 API 加载内容）
 ├── css/style.css           # 全部样式
 ├── js/
-│   ├── api.js              # 后端接口客户端（内容/词典/账号/同步/复习）
+│   ├── api.js              # 后端接口客户端（内容 / 词典 / 账号 / 同步 / 复习）
 │   ├── auth.js             # 登录状态、令牌存储、登录后数据同步
 │   ├── review.js           # SM-2 复习界面与状态机
 │   ├── i18n.js             # 中英双语文案
 │   ├── speech.js           # 朗读封装（Web Speech API）
-│   ├── dict.js             # 点词查询（本地词库 / 服务端词典 / 在线兜底）
+│   ├── dict.js             # 点词查询（API 内存词库 / 服务端词典 / 在线兜底）
 │   ├── wordbook.js         # 生词本（本地缓存 + 登录后同步）
 │   ├── notes.js            # 逐句笔记（本地缓存 + 登录后同步）
-│   └── app.js              # 路由、渲染、交互、账号区接线
-├── data/                   # 内容种子 + 静态降级数据（前端直接 <script> 加载）
-│   ├── scenes-index.js     # 分类与场景清单
-│   ├── patterns.js         # 句型公式
-│   ├── glossary.js         # 精修词库（24 词，含常用搭配）
-│   ├── common-words.js     # 基础词库（279 词，简明中文）
-│   └── scenes/             # 每个场景一个文件（_TEMPLATE.js 为模板）
+│   └── app.js              # 路由、渲染、交互、账号区接线、内容加载 / 错误重试
+├── content/                # 课程内容唯一来源（JSON）
+│   ├── manifest.json       # { "schemaVersion": 1 }
+│   ├── scenes-index.json   # 分类与场景清单
+│   ├── scenes/             # 每个场景一个 JSON（_TEMPLATE.json 为模板）
+│   ├── patterns.json       # 句型公式
+│   ├── glossary.json       # 精修词库（24 词，含常用搭配）
+│   ├── common-words.json   # 基础词库（279 词，简明中文）
+│   └── README.md           # 内容编写说明
 ├── tools/
-│   ├── check-content.mjs   # 内容自检（场景字段/清单一致性）
+│   ├── check-content.mjs   # 内容自检（调用 server 同一套校验规则）
 │   └── build-dict.mjs      # 可选：从 ECDICT 重新生成 server/seed/dict-core.js
 ├── server/                 # 后端（详见 server/README.md）
-│   ├── src/                # TypeScript 源码（app / db / lib / middleware / repositories / routes / scripts）
-│   ├── src/migrations/     # SQL 迁移 001~004
-│   ├── seed/dict-core.js   # 词典种子（前端不再加载它）
+│   ├── src/                # TypeScript 源码（app / db / content / lib / middleware / repositories / routes / scripts）
+│   ├── src/migrations/     # SQL 迁移 001~005（005 = content_meta）
+│   ├── seed/dict-core.js   # 词典种子（前端不加载，只通过 import:dict 导入）
 │   ├── data/app.db         # 运行时 SQLite 数据库（git 忽略）
 │   └── scripts/            # 构建辅助脚本（复制迁移到 dist）
-├── SKILL.md                # 内容维护说明（补内容前必读）
-├── DEPLOY.md               # 部署（纯静态 + 后端）
+├── SKILL.md                # 内容编写分步指南（补内容前必读）
+├── DEPLOY.md               # 部署（路线仍待定）
 ├── README.md
 └── server/README.md
 ```
 
 ---
 
-## 数据从哪来（重要）
+## 内容从哪来（重要）
 
-1. **`data/*.js`**：既是内容种子，也是**纯静态模式的降级数据**。改了场景/句型/词库后：
-   - 纯静态模式：刷新页面即可生效；
-   - 全栈模式：**必须执行 `cd server && npm run import`**，否则接口返回的仍是旧内容。
-   - 改完建议先跑 `node tools/check-content.mjs` 自检。
+1. **`content/*.json`**：课程内容的唯一来源。改了场景 / 句型 / 词库后：
+   - 只校验（不碰数据库）：`cd server && npm run check:content`，或在仓库根 `node tools/check-content.mjs`；
+   - 生效：`npm run dev` 会自动重启并导入；`npm start` 模式下**重启服务**即可（hash 变化才会导入）；
+   - 想强制重新导入：`cd server && npm run import`（幂等）。
+   - 不需要再手动编辑 `data/*.js`（该目录已删除）。
 2. **`server/seed/dict-core.js`**：词典种子（15000 词条 + 17098 变形），由 `tools/build-dict.mjs` 从 ECDICT 生成。
-   它不再被前端加载，只通过 `cd server && npm run import:dict` 导入数据库。
-3. **SQLite 数据库**：全栈模式运行时的唯一真相源（内容、词典、账号、用户数据、复习记录）。
-   `data/*.js` 只是种子；接口不会去读它们。
+   只通过 `cd server && npm run import:dict` 导入数据库，不参与启动时的内容同步。
+3. **SQLite 数据库**：运行时的数据存储（内容、词典、账号、用户数据、复习记录）。
+   `content/*.json` 只是内容源；接口不会去读 JSON 文件。启动同步只动内容表，**绝不触碰用户数据表**。
+
+### 加内容时的一条重要限制
+
+笔记与学习进度按 `line_index`（`dialogue` 数组下标，包含 divider）存储。
+**已发布场景暂时不要重排 / 插入对话行**，否则用户的笔记 / 进度会错位；需要扩写请追加到末尾或新建场景。详见 [content/README.md](content/README.md)。
 
 ---
 
@@ -128,20 +139,21 @@ english-project/
 
 ```bash
 cd server
-npm test            # 52 条测试（内容/词典/安全/账号/用户数据/复习算法/复习接口）
-npm run typecheck   # TypeScript 严格模式编译检查
-npm run lint        # ESLint
-npm run format:check # Prettier 格式检查
+npm test              # 63 条测试（内容 / 内容校验与启动同步 / 词典 / 安全 / 账号 / 用户数据 / 复习算法 / 复习接口）
+npm run typecheck     # TypeScript 严格模式编译检查
+npm run lint          # ESLint
+npm run format:check  # Prettier 格式检查
+npm run check:content # 内容校验（不碰数据库）
+npm run build         # 编译到 dist/ 并复制迁移
 ```
 
 ---
 
 ## 已知限制
 
-- **纯静态模式的精学单词只有本地 166 个候选词**（`glossary` 24 + `common-words` 279 经过滤后去重 166）。
-  想用完整 15000 词请启动后端。
+- **没有离线 / 纯静态模式**：必须启动后端并通过 `http://localhost:3000` 访问。
 - 后端**未实现 CORS**：前端与后端必须同源，或由反向代理把 `/api` 转发到后端。
 - 登录失败限流是**进程内存**实现：多实例部署时各自计数，重启清零。
 - `node:sqlite` 是 Node 的实验性内置模块，启动时会打印一条 `ExperimentalWarning`，属正常现象。
-- 数据库是 SQLite；迁到 Postgres 需要改 `server/src/repositories/`（以及迁移/导入脚本里的 SQL），见 `DEPLOY.md`。
-- 内容与词典目前只能在本地用脚本导入；没有在线内容后台。
+- 数据库是 SQLite；迁到 Postgres 需要改 `server/src/repositories/`（以及迁移 / 导入脚本里的 SQL），见 `DEPLOY.md`。
+- 内容与词典目前只能在本地用 JSON / 脚本导入；没有在线内容后台。
