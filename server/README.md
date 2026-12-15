@@ -1,7 +1,8 @@
 # 后端（server/）
 
 实战英语的后端服务：Node.js 22 + Express 4 + TypeScript（strict）+ SQLite（内置 `node:sqlite`）。
-提供内容接口、词典查询、账号、用户数据同步、SM-2 复习调度与学习进度。
+提供内容接口、词典查询、账号、用户数据同步、SM-2 复习调度与学习进度，
+以及本地 Kokoro TTS（`/api/v1/tts`，可选；模型文件不入库）。
 
 前端是零构建的静态 SPA；启动后端后由它顺便托管前端静态文件，所以全栈模式直接访问
 `http://localhost:3000` 即可（见根目录 [README.md](../README.md)）。
@@ -10,13 +11,14 @@
 
 ## 技术栈与设计取舍
 
-| 选择                               | 为什么                                                                                                            |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| **`node:sqlite`（Node 22 内置）**  | 不引入 `better-sqlite3` 这类需要 C++ 编译的原生依赖；零安装、纯内置，适合本项目的体量。                           |
-| **`crypto.scryptSync` 做密码哈希** | 不引入 `bcrypt`（原生模块，本机没有 C++ 工具链）；scrypt 是 Node 内置、被广泛认可的口令派生函数。                 |
-| **不透明随机令牌 + 数据库会话**    | 不引入 `jsonwebtoken`，也不手写 JWT 签名；令牌可随时吊销，数据库只存 `sha256(token)` 的 hex，泄露也无法直接冒用。 |
-| **Express 4 + TypeScript strict**  | 依赖少、模型简单；strict + ESLint/Prettier 保证质量。                                                             |
-| **统一 JSON 信封**                 | 成功 `{"ok":true,"data":...}`、失败 `{"ok":false,"error":{"code":"...","message":"..."}}`，客户端只处理一种结构。 |
+| 选择                               | 为什么                                                                                                                                               |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`node:sqlite`（Node 22 内置）**  | 不引入 `better-sqlite3` 这类需要 C++ 编译的原生依赖；零安装、纯内置，适合本项目的体量。                                                              |
+| **`crypto.scryptSync` 做密码哈希** | 不引入 `bcrypt`（原生模块，本机没有 C++ 工具链）；scrypt 是 Node 内置、被广泛认可的口令派生函数。                                                    |
+| **不透明随机令牌 + 数据库会话**    | 不引入 `jsonwebtoken`，也不手写 JWT 签名；令牌可随时吊销，数据库只存 `sha256(token)` 的 hex，泄露也无法直接冒用。                                    |
+| **Express 4 + TypeScript strict**  | 依赖少、模型简单；strict + ESLint/Prettier 保证质量。                                                                                                |
+| **统一 JSON 信封**                 | 成功 `{"ok":true,"data":...}`、失败 `{"ok":false,"error":{"code":"...","message":"..."}}`，客户端只处理一种结构。                                    |
+| **本地 Kokoro TTS（q8 / CPU）**    | `kokoro-js@1.2.1` + `@huggingface/transformers@3.8.1` 精确版本；模型本地加载、运行时禁网，浏览器只收 16-bit PCM WAV，无需任何云端 key 或第三方 TTS。 |
 
 ---
 
@@ -28,7 +30,7 @@ server/
 │   ├── app.ts              # createApp(db)：中间件顺序、路由挂载、静态托管、404/错误处理
 │   ├── index.ts            # 进程入口：打开数据库 → 校验/同步内容 → 监听端口 → 优雅关闭
 │   ├── db.ts               # 打开 SQLite、PRAGMA(WAL/外键)、按 user_version 执行迁移
-│   ├── env.ts              # 读取 .env 与环境变量（PORT / DB_PATH / JWT_SECRET）
+│   ├── env.ts              # 读取 .env 与环境变量（PORT / DB_PATH / JWT_SECRET / KOKORO_MODEL_DIR / TTS_CACHE_DIR）
 │   ├── content/
 │   │   └── loader.ts       # 读取 content/*.json、全量校验、内容 hash（唯一校验规则）
 │   ├── lib/                # 纯工具与业务算法（无 SQL）
@@ -47,15 +49,27 @@ server/
 │   │   ├── userDataRepo.ts     # 生词本 / 笔记 / 偏好
 │   │   └── reviewRepo.ts       # 复习调度 / 复习日志 / 学习进度
 │   ├── routes/             # 路由：只做参数校验 + 调仓库 + 包响应
-│   │   ├── content.ts  dictionary.ts  auth.ts  userData.ts  review.ts
+│   │   ├── content.ts  dictionary.ts  auth.ts  userData.ts  review.ts  tts.ts
+│   ├── tts/                # 本地 Kokoro TTS（与路由分层，可注入 fake 引擎）
+│   │   ├── voices.ts       # 声音白名单（af_heart / am_michael / am_puck）与长度等常量
+│   │   ├── model.ts        # 模型必需文件检查（只 stat，不加载模型）
+│   │   ├── engine.ts       # KokoroEngine：懒加载模型、强制离线、调用 generate
+│   │   ├── service.ts      # 校验 → 模型可用性 → 缓存 → 去重/排队 → 引擎 → WAV → 写缓存
+│   │   ├── queue.ts        # 单并发 + 有界排队（超出 503 TTS_BUSY）
+│   │   ├── cache.ts        # 磁盘缓存（sha256 key、原子写入、损坏文件按未命中）
+│   │   ├── wav.ts          # Float32 → 16-bit PCM 单声道 WAV 编码/校验
+│   │   └── errors.ts       # TtsError（code/status）
 │   ├── migrations/         # SQL 迁移（001~005，按 user_version 顺序执行）
 │   └── scripts/            # 导入脚本（可被测试直接调用）
 │       ├── import-content.ts   # content/*.json → SQLite（含 ensureContentFresh 启动同步）
 │       ├── check-content.ts    # 只校验 content/，不碰数据库（npm run check:content）
-│       └── import-dict.ts      # seed/dict-core.js → SQLite
+│       ├── import-dict.ts      # seed/dict-core.js → SQLite
+│       └── warm-tts.ts         # 预热对话台词的 3 个 Kokoro 声音（npm run tts:warm，不碰数据库）
 ├── scripts/copy-migrations.mjs  # 构建时把 src/migrations/*.sql 复制到 dist/
 ├── seed/dict-core.js       # 词典种子（15000 词条 / 17098 变形，前端不再加载）
 ├── data/app.db             # 运行时数据库（git 忽略，首次启动自动创建）
+├── data/tts-cache/         # TTS 磁盘缓存（git 忽略，运行时生成）
+├── models/                 # 本地 Kokoro 模型与试点运行时（git 忽略，不入库；部署时单独提供）
 ├── .env.example            # 环境变量示例
 ├── eslint.config.mjs  .prettierrc.json  .prettierignore  .gitattributes
 ├── package.json  tsconfig.json  package-lock.json
@@ -91,13 +105,14 @@ server/
 | `npm run build`         | `tsc` 编译到 `dist/`，并把 `src/migrations/*.sql` 复制到 `dist/migrations/`                                      |
 | `npm start`             | 运行编译产物：`node dist/index.js`                                                                               |
 | `npm run typecheck`     | `tsc --noEmit`（严格模式类型检查）                                                                               |
-| `npm run lint`          | ESLint（flat config，忽略 `dist/`、`node_modules/`、`seed/`）                                                    |
+| `npm run lint`          | ESLint（flat config，忽略 `dist/`、`node_modules/`、`seed/`、`models/`）                                         |
 | `npm run format`        | Prettier 写入格式化                                                                                              |
 | `npm run format:check`  | Prettier 只检查不修改                                                                                            |
-| `npm test`              | 运行 9 个测试文件、共 63 条测试（node:test）                                                                     |
+| `npm test`              | 运行 10 个测试文件、共 72 条测试（node:test；TTS 用 fake 引擎，不加载真实模型）                                  |
 | `npm run check:content` | 只校验 `content/*.json`（不连接数据库）；有错误退出码 1                                                          |
 | `npm run import`        | 把 `content/*.json` 的内容强制导入数据库（幂等：先清内容表再全量写，并更新 content_meta）                        |
 | `npm run import:dict`   | 把 `seed/dict-core.js` 的词典导入数据库（幂等）                                                                  |
+| `npm run tts:warm`      | 读 `content/` 对话行，为 3 个 Kokoro 声音预热 `data/tts-cache/`（`-- --voices=af_heart` 可只选部分；不碰数据库） |
 
 > 正常启动（`npm run dev` / `npm start`）会先执行 `ensureContentFresh`：完整校验 + 计算内容 hash；
 > hash 与 `content_meta` 相同就跳过，不同 / 首次才在事务里重新导入内容表。
@@ -109,11 +124,13 @@ server/
 
 复制 `.env.example` 为 `.env`（可选；不建则用默认值）。
 
-| 变量         | 默认值          | 说明                                                                          |
-| ------------ | --------------- | ----------------------------------------------------------------------------- |
-| `PORT`       | `3000`          | HTTP 监听端口；非 1~65535 的整数会直接报错退出                                |
-| `DB_PATH`    | `./data/app.db` | SQLite 文件路径（相对**启动目录**，即 `server/`）；目录不存在会自动创建       |
-| `JWT_SECRET` | 无              | **当前版本未使用**：认证用不透明令牌 + 数据库会话，不签发 JWT；保留给将来扩展 |
+| 变量               | 默认值                  | 说明                                                                                        |
+| ------------------ | ----------------------- | ------------------------------------------------------------------------------------------- |
+| `PORT`             | `3000`                  | HTTP 监听端口；非 1~65535 的整数会直接报错退出                                              |
+| `DB_PATH`          | `./data/app.db`         | SQLite 文件路径（相对**启动目录**，即 `server/`）；目录不存在会自动创建                     |
+| `JWT_SECRET`       | 无                      | **当前版本未使用**：认证用不透明令牌 + 数据库会话，不签发 JWT；保留给将来扩展               |
+| `KOKORO_MODEL_DIR` | `models/kokoro-v1.0-en` | 本地 Kokoro 模型目录；相对路径相对 **`server/`** 解析（与启动 cwd 无关），绝对路径原样使用  |
+| `TTS_CACHE_DIR`    | `data/tts-cache`        | TTS 磁盘缓存目录；相对路径同样相对 **`server/`** 解析；部署时如需保留跨重启缓存请指向持久盘 |
 
 ---
 
@@ -122,6 +139,7 @@ server/
 - 前缀：除健康检查外都是 `/api/v1`。
 - 成功统一 `{"ok":true,"data":...}`；失败 `{"ok":false,"error":{"code":"...","message":"..."}}`。
 - **例外**：`GET /healthz` 直接返回 `{"ok":true}`（没有 `data` 包装）。
+- **例外**：`GET /api/v1/tts` 成功（200）直接返回 `audio/wav` 二进制（音频无法再包 JSON）；失败仍返回统一 JSON 错误信封。
 - `204` 响应没有响应体。
 - “需登录”= 需要请求头 `Authorization: Bearer <token>`，缺失/失效返回 `401 UNAUTHORIZED`。
 
@@ -149,6 +167,18 @@ server/
 | ---- | ----------------------------------- | ---- | ------------------------------------------------------------------------------ | --------------- |
 | GET  | `/api/v1/dictionary/:word`          | 否   | 200，`{query,word,phonetic?,translationZh,matchedBy}`                          | 404 `NOT_FOUND` |
 | GET  | `/api/v1/dictionary/random?count=4` | 否   | 200，随机词数组；`count` 只夹上限 20；缺省 / 非数字 / 0 / 负数一律回退默认值 4 | —               |
+
+### 本地 TTS（公开，Kokoro）
+
+| 方法 | 路径                                     | 登录 | 成功                                                                                                                                             | 主要错误                                                                        |
+| ---- | ---------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| GET  | `/api/v1/tts/voices`                     | 否   | 200，`data:{provider:'kokoro',available,model:'kokoro-v1.0-en',dtype:'q8',voices:[{id,name,gender,lang},...]}`；不加载模型                       | —                                                                               |
+| GET  | `/api/v1/tts?voice=af_heart&text=Hello.` | 否   | 200，`Content-Type: audio/wav`（16-bit PCM 单声道 24kHz），带 `Content-Length`、`Cache-Control: public, max-age=86400`、`X-TTS-Cache: hit\|miss` | 400 `VALIDATION_ERROR`、503 `TTS_UNAVAILABLE`、503 `TTS_BUSY`、500 `TTS_FAILED` |
+
+- 声音白名单只有 3 个：`af_heart`（女，Heart）、`am_michael`（男，Michael）、`am_puck`（男，Puck）；其它 voice 一律 400。
+- `text` 会先 trim；空值 → 400；长度上限 400 字符（超限 → 400）；查询参数里的中文/空格/`&` 等按 URL 解码后处理。
+- `/tts/voices` 的 `available` 只看模型必需文件是否存在（`config.json`、`tokenizer.json`、`tokenizer_config.json`、`onnx/model_quantized.onnx`），**不会为了回答它加载模型**；缺文件时 `available=false`，`voices` 仍列出 3 个声音，由前端按 `available` 处理。
+- 不需要鉴权（与内容接口一致）；文本长度上限、声音白名单、单并发 + 有界排队就是防护。**上线公网前请评估是否需要在反向代理层再加限流。**
 
 ### 认证
 
@@ -203,6 +233,75 @@ server/
 
 ---
 
+## 本地 Kokoro TTS（`/api/v1/tts`）
+
+### 依赖与模型
+
+- 运行时依赖（精确版本，已写入 `package.json` / `package-lock.json`）：
+  `kokoro-js@1.2.1`、`@huggingface/transformers@3.8.1`（会带入 `onnxruntime-node`、`phonemizer` 等）。
+- 模型目录默认 `server/models/kokoro-v1.0-en/`（**不入库**，`.gitignore` 忽略 `server/models/`），采用英文 **q8**：
+  - 必需文件：`config.json`、`tokenizer.json`、`tokenizer_config.json`、`onnx/model_quantized.onnx`（约 92MB）；
+  - `voices/*.bin` 是仓库完整留档；kokoro-js 运行时实际读取的是 npm 包 `kokoro-js/voices/` 下自带的声音文件，部署时不要漏装 npm 依赖；
+  - 模型来源与校验详见试点报告 `server/models/_pilot/PILOT.md`（本地文件，不入库）。
+- 可用 `KOKORO_MODEL_DIR` 覆盖模型目录、`TTS_CACHE_DIR` 覆盖缓存目录；相对路径相对 **`server/`** 解析，不依赖启动 cwd。
+
+### 加载、离线与错误
+
+- **懒加载**：启动、创建路由、`GET /api/v1/tts/voices` 都不加载模型；首次真正合成时才
+  `KokoroTTS.from_pretrained(<模型目录名>, { dtype:'q8', device:'cpu' })`。
+- **绝不联网**：加载前设置 `env.allowRemoteModels=false`、`env.allowLocalModels=true`、`env.localModelPath=<模型父目录>`、
+  `env.useFSCache=false`、`env.useBrowserCache=false`；本地加载不需要 Hugging Face 缓存目录。
+- 模型文件缺失：`/tts` 返回 503 `TTS_UNAVAILABLE`（即使磁盘上有旧缓存也不返回），服务本身照常运行；补齐文件后后续请求可重试。
+- 模型加载失败：记录日志并返回 503 `TTS_UNAVAILABLE`，清空加载 Promise 允许下次重试；不会让进程崩溃。
+- 合成失败：返回 500 `TTS_FAILED`，不写缓存；客户端只会看到安全文案，堆栈只进服务端日志。
+- 错误码：`TTS_UNAVAILABLE`(503)、`TTS_BUSY`(503)、`TTS_FAILED`(500)、`VALIDATION_ERROR`(400)。
+
+### 并发、队列与缓存
+
+- CPU 推理很重：同一进程内 **单例引擎 + 串行队列**，同时只合成 1 条，另外最多排队 **16** 条；
+  超出立即返回 503 `TTS_BUSY`（不积压）。相同 `voice+text` 的并发请求复用同一个 in-flight Promise，只合成一次。
+- 队列只对「未命中缓存」的请求生效；命中缓存直接返回、不加载模型、不占队列。
+- 磁盘缓存默认 `server/data/tts-cache/`（已 gitignore）：
+  - key = `sha256(provider/model/dtype/voice/speed/format/text)`，文件为 `<key>.wav`；
+  - 原子写入（同目录临时文件 + rename），跨重启复用；读取时校验 WAV 头，损坏/截断/格式不符按未命中重新生成并覆盖；
+  - 缓存 key 不包含 `TTS_CACHE_DIR`，可整体迁移缓存目录；升级模型或改变 WAV 格式时请提高 `CACHE_KEY_VERSION`（`src/tts/cache.ts`）。
+- 输出统一为 **16-bit PCM 单声道 WAV**（采样率沿用模型实际输出，Kokoro 为 24kHz），Chrome/Edge 均可直接 `<audio>` 播放；
+  kokoro-js 原始的 32-bit float WAV 不直接对外。
+
+### 预热
+
+```bash
+cd server
+npm run tts:warm                              # 当前内容：47 条对话行 × 3 个声音 = 141 次请求
+npm run tts:warm -- --voices=af_heart         # 只预热部分声音（逗号分隔）
+```
+
+- Windows PowerShell 5.1 下 `npm run ... -- --voices=...` 有时不会把 `--` 后的参数传给脚本
+  （npm 会把它当配置），可改用 `npx tsx src/scripts/warm-tts.ts --voices=af_heart`，
+  或先设置环境变量 `TTS_WARM_VOICES=af_heart` 再 `npm run tts:warm`。
+- 预热复用内容加载器（只读 `content/`，不依赖、不修改数据库）与同一个 `TtsService`/缓存 key；缓存命中跳过。
+- 本机 q8 实测一条 3 秒台词约 1.8–2.2 秒（长句会到 5–8 秒）；首次请求还含约 1 秒模型加载。
+  47 条对话行 × 3 个声音全量预热实测 530.7 秒、生成 141 个 WAV（37.14 MiB）。预热后浏览器端几乎即时返回。
+- 退出时打印每个声音的新合成/缓存命中/失败数与总耗时、缓存文件数与体积；有失败则退出码 1。
+
+### 前端默认值（与后端约定）
+
+- 对话默认角色声：未保存角色偏好且 Kokoro 可用时，右侧/我方（`guest`/`me`/`self`）= `kokoro:af_heart`，
+  左侧/对方 = `kokoro:am_michael`；`am_puck` 作为左侧可选男声出现在下拉里。若 Kokoro 不可用，保持原有本地男女声逻辑。
+- **默认全局语音 `rte_voice` 不会自动改为 Kokoro**：保持用户已有本地/在线/Edge 保存值（新用户仍是 `local`），Kokoro 只作为下拉可选项。
+- 已保存的 `kokoro:...` 在服务不可用/未注册时回退到同性别本地声，不覆盖 localStorage；播放超时/HTTP 失败同样回退并提示（`fromId` 为 `kokoro:...`）。
+- 单词、例句、句型、生词本仍按全局默认语音；对话行、连读、笔记台词按角色声音。
+
+### 部署注意（路线仍待用户决定）
+
+- 模型文件不在仓库里：部署时必须单独把 `kokoro-v1.0-en/` 放到 `server/models/`，或设置 `KOKORO_MODEL_DIR` 指向它（只需上述必需文件，约 92MB；`voices/` 可省略）。
+- `npm install` 会安装 `onnxruntime-node` 等平台二进制，需在目标平台（Linux/Windows）执行，并保证 `server/node_modules` 可用。
+- 运行时需要额外的内存与 CPU：q8 下本机实测 Node 常驻约数百 MB、合成时约用满多核；建议单实例部署，避免多个进程同时推理。
+- 缓存目录可用 `TTS_CACHE_DIR` 指到持久盘以复用预热结果；不持久化只影响首次延迟，不影响正确性。
+- 服务端不主动下载模型；如从外部获取模型，请自行校验文件完整性（试点报告里有 SHA256）。
+
+---
+
 ## 错误码
 
 | code                  | HTTP | 含义                                         |
@@ -214,6 +313,9 @@ server/
 | `NOT_FOUND`           | 404  | 资源不存在（场景 / 词条 / 生词）或路由不存在 |
 | `TOO_MANY_REQUESTS`   | 429  | 登录失败次数过多                             |
 | `INTERNAL`            | 500  | 服务器内部错误（不返回堆栈）                 |
+| `TTS_UNAVAILABLE`     | 503  | 本地 TTS 模型缺失/加载失败（可稍后重试）     |
+| `TTS_BUSY`            | 503  | 本地 TTS 排队已满，请稍后再试                |
+| `TTS_FAILED`          | 500  | 本地 TTS 合成/编码失败（不返回堆栈）         |
 
 ---
 
@@ -297,10 +399,11 @@ npm run dev          # 或 npm start：启动时自动导入 content/ 内容
 
 ```bash
 cd server
-npm test   # 63 条：内容 / 内容校验与启动同步 / 词典 / 安全路径 / 账号 / 用户数据 / SM-2 算法 / 复习接口
+npm test   # 72 条：内容 / 内容校验与启动同步 / 词典 / 安全路径 / 账号 / 用户数据 / SM-2 算法 / 复习接口 / TTS
 ```
 
-测试全部使用内存数据库（`:memory:`）或临时库，不会动 `data/app.db`。
+测试全部使用内存数据库（`:memory:`）或临时库，不会动 `data/app.db`；TTS 测试用 fake 引擎 + 临时模型/缓存目录，
+**不会加载真实模型**。
 
 ---
 

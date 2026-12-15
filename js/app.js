@@ -107,6 +107,32 @@
    *   3) 任何一步失败（网络错误、接口失败、分类为空、数据不完整）都显示错误界面，
    *      不填充任何内容，也不静默降级（已经没有 data/*.js 静态数据）。
    */
+  // 与内容并行请求本地 Kokoro 声音清单；任何失败都静默降级为「不可用」，
+  // 绝不影响内容加载（后端未接 / 404 / 超时都只是没有服务端声音可选项）。
+  function loadTtsVoices() {
+    if (!window.API || typeof window.API.getTtsVoices !== 'function') {
+      return Promise.resolve(null);
+    }
+    try {
+      return window.API.getTtsVoices().then(
+        function (info) { return info; },
+        function () { return null; }
+      );
+    } catch (e) {
+      return Promise.resolve(null);
+    }
+  }
+
+  // 注册服务器声音（须在 router() 之前完成，对话默认角色声才会优先 Kokoro）
+  function applyTtsVoices(info) {
+    if (!window.Speech || typeof window.Speech.registerServerVoices !== 'function') return;
+    try {
+      window.Speech.registerServerVoices(info);
+    } catch (e) {
+      // 语音注册失败不影响内容与既有朗读
+    }
+  }
+
   function loadContent(done) {
     if (!window.API || typeof window.API.getCategories !== 'function' ||
         typeof window.API.getPatterns !== 'function' ||
@@ -151,8 +177,10 @@
       Promise.all([
         window.API.getCategories(),
         window.API.getPatterns(),
-        window.API.getLexicon()
+        window.API.getLexicon(),
+        loadTtsVoices()
       ]).then(function (res) {
+        applyTtsVoices(res[3]);
         var cats = res[0];
         if (!Array.isArray(cats) || !cats.length) throw new Error('分类为空');
         var ids = collectSceneIds(cats);

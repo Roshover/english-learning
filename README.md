@@ -43,6 +43,9 @@ npm run dev           # 开发模式（tsx watch），监听 http://localhost:30
 - 想跑编译后的版本：`npm run build && npm start`（改动 `content/` 后需重启服务才会重新导入）。
 - 数据库文件默认在 `server/data/app.db`（已被 `.gitignore` 忽略）；删掉后重启即可自动重建内容，词典再跑一次 `npm run import:dict`。
 - 前端界面与错误提示均为中英双语；朗读建议用 Chrome / Edge / Safari。
+- **本地 Kokoro 语音（可选）**：`npm install` 会装上 `kokoro-js` / `@huggingface/transformers`，但模型文件（q8，约 92MB）**不在仓库里**；
+  默认语音/本地/在线朗读不依赖它。要启用 Kokoro 声音，把 `kokoro-v1.0-en/` 放到 `server/models/`（或设置 `KOKORO_MODEL_DIR`），
+  再 `cd server && npm run tts:warm` 预热对话台词（详见 [server/README.md](server/README.md)）。
 
 ---
 
@@ -54,7 +57,9 @@ npm run dev           # 开发模式（tsx watch），监听 http://localhost:30
 - 📘 **词汇预习**：音标、词性、双语释义、例句
 - 💬 **情景对话**：中英对照、气泡式角色对话、分节标题
 - 🔊 **点击朗读**：整句 / 单词 / 逐句连读（浏览器原生 Web Speech API，无需 key）；在线整句走百度、单词可走有道（`<audio>` 播放）
+- 🎧 **本地 Kokoro 语音（可选）**：`kokoro-js@1.2.1` + `@huggingface/transformers@3.8.1` + 英文 q8 模型，纯本地 CPU 合成、运行时禁网、无需 key；提供 `af_heart`（女）、`am_michael`（男）、`am_puck`（男）三个声音，由后端 `GET /api/v1/tts` 输出 16-bit PCM WAV。模型不可用时自动回退本地语音，服务照常运行。部署与模型说明见 [server/README.md](server/README.md) / [DEPLOY.md](DEPLOY.md)。
 - 🗣️ **对话按角色配音**：右侧（`guest` / `me` / `self`，学习者）与左侧（其他 `roleKey`）可在 ⚙️ 设置里各选一个男/女声；首次未配置时自动取本机两个不同性别的本地英文声（如 David / Zira）。对话行按钮、点击气泡、逐句播放、连读全部、笔记列表台词都按角色选声；单词、例句、句型仍用默认语音。角色选择保存在本机 `localStorage`（`rte_role_voice_right` / `rte_role_voice_left`），只有显式选择才写入；保存的声音在当前浏览器不可用时回退到同性别本地声，不会覆盖已保存值。
+- 🎙️ **Kokoro 角色默认声**：未保存角色偏好且 Kokoro 可用时，对话右侧默认 `kokoro:af_heart`、左侧默认 `kokoro:am_michael`（另可选 `kokoro:am_puck` 作为左侧男声）；**默认全局语音 `rte_voice` 不会自动改成 Kokoro**，单词/例句/句型仍按用户已有选择（新用户为 `local`）。Kokoro 也出现在默认语音下拉里供自选。Kokoro 播放失败/超时时回退同性别本地声并提示，已保存选择不被覆盖。
 - 🛡️ **百度 Referer 防盗链修复**：页面 `<head>` 使用 `<meta name="referrer" content="same-origin" />`，跨域音频请求（百度 / 有道）不再携带本站 Referer，百度整句正常返回 `audio/mpeg`，不再因此触发本地回退提示。
 - 🃏 **点词看释义**：API 词库（场景词汇 / glossary / common）→ 服务端词典 → 在线词典兜底
 - 🧩 **句型公式**：10 个分类 / 36 条句型 / 72 个例句
@@ -105,10 +110,13 @@ english-project/
 │   ├── check-content.mjs   # 内容自检（调用 server 同一套校验规则）
 │   └── build-dict.mjs      # 可选：从 ECDICT 重新生成 server/seed/dict-core.js
 ├── server/                 # 后端（详见 server/README.md）
-│   ├── src/                # TypeScript 源码（app / db / content / lib / middleware / repositories / routes / scripts）
+│   ├── src/                # TypeScript 源码（app / db / content / lib / middleware / repositories / routes / tts / scripts）
 │   ├── src/migrations/     # SQL 迁移 001~005（005 = content_meta）
+│   ├── src/tts/            # 本地 Kokoro TTS：懒加载引擎 / 队列 / 磁盘缓存 / WAV 编码
 │   ├── seed/dict-core.js   # 词典种子（前端不加载，只通过 import:dict 导入）
 │   ├── data/app.db         # 运行时 SQLite 数据库（git 忽略）
+│   ├── data/tts-cache/     # TTS 磁盘缓存（git 忽略；npm run tts:warm 生成）
+│   ├── models/             # 本地 Kokoro 模型与试点文件（git 忽略，不入库）
 │   └── scripts/            # 构建辅助脚本（复制迁移到 dist）
 ├── SKILL.md                # 内容编写分步指南（补内容前必读）
 ├── DEPLOY.md               # 部署（路线仍待定）
@@ -141,7 +149,7 @@ english-project/
 
 ```bash
 cd server
-npm test              # 63 条测试（内容 / 内容校验与启动同步 / 词典 / 安全 / 账号 / 用户数据 / 复习算法 / 复习接口）
+npm test              # 72 条测试（内容 / 内容校验与启动同步 / 词典 / 安全 / 账号 / 用户数据 / 复习算法 / 复习接口 / TTS）
 npm run typecheck     # TypeScript 严格模式编译检查
 npm run lint          # ESLint
 npm run format:check  # Prettier 格式检查
@@ -160,4 +168,5 @@ npm run build         # 编译到 dist/ 并复制迁移
 - 数据库是 SQLite；迁到 Postgres 需要改 `server/src/repositories/`（以及迁移 / 导入脚本里的 SQL），见 `DEPLOY.md`。
 - 内容与词典目前只能在本地用 JSON / 脚本导入；没有在线内容后台。
 - 百度 / 有道是第三方免费接口，没有 SLA；页面级 Referrer 策略只解决当前 Referer 防盗链，第三方再改限制仍可能失效（失败时会自动回退本地语音并提示）。
-- 对话角色声音只列「本机具体本地英文声 / Edge 云端男、女声」，依赖本机语音清单和按常见语音名的性别启发式；判不出性别的语音不会出现在角色下拉里。换设备 / 浏览器后不可用的已保存选择会回退到同性别本地声，但不会覆盖保存值。
+- 对话角色声音列「本机具体本地英文声 / Edge 云端男、女声 / 可用的 Kokoro 声音」，依赖本机语音清单（和按常见语音名的性别启发式）以及 Kokoro 服务是否可用；判不出性别的语音不会出现在角色下拉里。换设备 / 浏览器后不可用的已保存选择会回退到同性别本地声，但不会覆盖保存值。
+- **Kokoro 本地语音**：模型文件不入库、需单独提供；CPU 推理较慢（本机 q8 一条 3 秒台词约 1.8–2.2 秒，长句更久，首次还需约 1 秒加载模型），因此后端单并发 + 最多 16 条排队（超出 503），并建议用 `npm run tts:warm` 预热；单次文本上限 400 字符；超长或服务/模型不可用时前端回退同性别本地声。模型支持英文声音（当前白名单 3 个）。

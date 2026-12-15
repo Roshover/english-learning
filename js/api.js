@@ -128,6 +128,14 @@
       return request('/api/v1/lexicon');
     },
 
+    /**
+     * GET /api/v1/tts/voices —— 本地 Kokoro 声音清单。
+     * 失败会 reject（与其它接口一致）；调用方（app.js）自行兜底为不可用，不阻塞内容加载。
+     */
+    getTtsVoices: function () {
+      return request('/api/v1/tts/voices');
+    },
+
     /** GET /api/v1/scenes/:id */
     getScene: function (id) {
       return request('/api/v1/scenes/' + encodeURIComponent(String(id)));

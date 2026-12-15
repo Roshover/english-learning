@@ -15,13 +15,16 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "node --import tsx --test src/app.test.ts src/content.test.ts src/content-loader.test.ts src/security.test.ts src/dictionary.test.ts src/auth.test.ts src/userData.test.ts src/srs.test.ts src/review.test.ts",
+    "test": "node --import tsx --test src/app.test.ts src/content.test.ts src/content-loader.test.ts src/security.test.ts src/dictionary.test.ts src/auth.test.ts src/userData.test.ts src/srs.test.ts src/review.test.ts src/tts.test.ts",
     "import": "tsx src/scripts/import-content.ts",
     "import:dict": "tsx src/scripts/import-dict.ts",
-    "check:content": "tsx src/scripts/check-content.ts"
+    "check:content": "tsx src/scripts/check-content.ts",
+    "tts:warm": "tsx src/scripts/warm-tts.ts"
   },
   "dependencies": {
-    "express": "^4.21.2"
+    "@huggingface/transformers": "3.8.1",
+    "express": "^4.21.2",
+    "kokoro-js": "1.2.1"
   },
   "devDependencies": {
     "@eslint/js": "^9",

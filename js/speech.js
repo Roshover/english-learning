@@ -11,6 +11,12 @@
  * 对话行按角色分两路声音（right = guest/me/self，left = 其他 roleKey），
  * 用 localStorage 的 rte_role_voice_right / rte_role_voice_left 记住用户选择；
  * 未选择时按当前本机语音动态解析为两个不同性别的本地声音。
+ * 另支持本地 Kokoro 服务端声音（kind:'server'，id 形如 kokoro:af_heart / am_michael / am_puck）：
+ *   由后端 /api/v1/tts/voices 注册；播放走 GET /api/v1/tts（<audio> 播放 16-bit PCM WAV）。
+ *   无保存角色偏好且服务端可用时，对话默认右侧 kokoro:af_heart、左侧 kokoro:am_michael；
+ *   默认全局语音 rte_voice 不因 Kokoro 出现而自动切换（仍保留已保存值 / 默认 local）。
+ *   Kokoro 播放超时、HTTP/网络失败时回退同性别本地声并 emitFallback；本地生成文本超过
+ *   服务端上限（400 字符）或服务端声音不可用时直接使用同性别本地声。
  *
  * 设计要点：
  *   - 本地语音永不武装看门狗（慢启动不能被 cancel）；
@@ -31,6 +37,20 @@
   var LS_ACCENT = 'rte_accent';
   var LS_ROLE_VOICE = { right: 'rte_role_voice_right', left: 'rte_role_voice_left' };
 
+  // 服务端 Kokoro 声音：id = 'kokoro:<engineVoice>'，白名单由后端控制
+  var SERVER_VOICE_PREFIX = 'kokoro:';
+  var SERVER_MAX_TEXT_LENGTH = 400;
+  // 首次请求可能包含模型懒加载 + 串行排队，比在线音频（8s）放宽很多
+  var SERVER_AUDIO_TIMEOUT_MS = 30000;
+
+  // 后端 voices 接口失败（刷新后暂时拿不到清单）时，用来识别已保存的 Kokoro 偏好性别；
+  // 仅作兜底，实际可用清单始终以后端注册结果为准、以后端 available 为准。
+  var SERVER_VOICE_FALLBACK = {
+    af_heart: { name: 'Heart', gender: 'female', lang: 'en-US' },
+    am_michael: { name: 'Michael', gender: 'male', lang: 'en-US' },
+    am_puck: { name: 'Puck', gender: 'male', lang: 'en-US' }
+  };
+
   var VOICE_OPTIONS = [
     { id: 'youdao', zh: '在线 · 有道（单词/短语）', en: 'Online · Youdao (words)', gender: 'unknown', kind: 'online' },
     { id: 'baidu', zh: '在线 · 百度（整句）', en: 'Online · Baidu (sentences)', gender: 'unknown', kind: 'online' },
@@ -48,6 +68,10 @@
   function normalizeVoiceId(raw) {
     // local:<voice.name> 即使当前语音清单还没加载出来也要保留，避免覆盖用户选择
     if (typeof raw === 'string' && raw.indexOf('local:') === 0 && raw.length > 6) return raw;
+    // 已保存的服务端声音同理：后端暂时不可用时也不覆盖，播放时回退同性别本地声
+    if (typeof raw === 'string' && raw.indexOf(SERVER_VOICE_PREFIX) === 0 && raw.length > SERVER_VOICE_PREFIX.length) {
+      return raw;
+    }
     return VOICE_IDS.indexOf(raw) >= 0 ? raw : DEFAULT_VOICE; // 旧值（Web Speech 名称）→ 默认
   }
 
@@ -56,6 +80,8 @@
     accent: localStorage.getItem(LS_ACCENT) || 'US',
     voiceId: normalizeVoiceId(localStorage.getItem(LS_VOICE)),
     voices: [],
+    serverVoices: [], // 后端注册的 Kokoro 声音元数据 [{ id, name, gender, lang }]
+    serverAvailable: false, // 后端模型可用（voices 接口的 available）
     playingAll: false
   };
   var stopGen = 0; // 每次 stop() 自增，让作废的朗读回调失效
@@ -111,11 +137,102 @@
     };
   }
 
+  // ---------- 服务端 Kokoro 声音（kind:'server'） ----------
+
+  /** 'kokoro:af_heart' → 'af_heart'；不是服务端 id 时返回 ''。 */
+  function serverEngineVoice(id) {
+    if (typeof id !== 'string' || id.indexOf(SERVER_VOICE_PREFIX) !== 0) return '';
+    return id.slice(SERVER_VOICE_PREFIX.length);
+  }
+
+  function normalizeServerGender(gender) {
+    return gender === 'male' || gender === 'female' ? gender : 'unknown';
+  }
+
+  function findRegisteredServerVoice(engineVoice) {
+    for (var i = 0; i < state.serverVoices.length; i++) {
+      if (state.serverVoices[i].id === engineVoice) return state.serverVoices[i];
+    }
+    return null;
+  }
+
+  // 从 id 推断声音性别：优先已注册元数据，其次兜底的三个内置声音。
+  // 对于未知 id 仅按 Kokoro 命名习惯（af_/bf_ 女、am_/bm_ 男）兜底，判断不了返回 unknown。
+  function serverVoiceMeta(id) {
+    var engine = serverEngineVoice(id);
+    if (!engine) return null;
+    var registered = findRegisteredServerVoice(engine);
+    if (registered) return registered;
+    if (Object.prototype.hasOwnProperty.call(SERVER_VOICE_FALLBACK, engine)) {
+      var fallback = SERVER_VOICE_FALLBACK[engine];
+      return { id: engine, name: fallback.name, gender: fallback.gender, lang: fallback.lang };
+    }
+    var g = /^(af|bf)_/.test(engine) ? 'female' : /^(am|bm)_/.test(engine) ? 'male' : 'unknown';
+    return { id: engine, name: engine, gender: g, lang: 'en-US' };
+  }
+
+  function serverVoiceGender(id) {
+    var meta = serverVoiceMeta(id);
+    return meta ? normalizeServerGender(meta.gender) : 'unknown';
+  }
+
+  function serverOptionLabel(id) {
+    var meta = serverVoiceMeta(id) || { id: serverEngineVoice(id), name: serverEngineVoice(id), gender: 'unknown' };
+    var g = normalizeServerGender(meta.gender);
+    var zhGender = g === 'male' ? '男声' : g === 'female' ? '女声' : '';
+    var enGender = g === 'male' ? 'male' : g === 'female' ? 'female' : '';
+    return {
+      id: id,
+      zh: 'Kokoro 本地 · ' + meta.name + (zhGender ? '（' + zhGender + '）' : ''),
+      en: 'Kokoro local · ' + meta.name + (enGender ? ' (' + enGender + ')' : ''),
+      gender: g,
+      kind: 'server'
+    };
+  }
+
+  // 服务端声音当前是否可真正请求：后端 available=true 且该声音在注册清单里
+  function isServerVoiceAvailable(id) {
+    if (!state.serverAvailable) return false;
+    var engine = serverEngineVoice(id);
+    if (!engine) return false;
+    var meta = findRegisteredServerVoice(engine);
+    if (!meta) return false;
+    var g = normalizeServerGender(meta.gender);
+    return g === 'male' || g === 'female';
+  }
+
+  /**
+   * 注册后端 /api/v1/tts/voices 的结果。
+   * info 可能为 null（接口失败/超时）：此时清空并标记不可用，已保存的 kokoro 偏好仍会被保留。
+   */
+  function registerServerVoices(info) {
+    var list = info && Array.isArray(info.voices) ? info.voices : [];
+    var cleaned = [];
+    var seen = {};
+    list.forEach(function (v) {
+      if (!v || typeof v.id !== 'string') return;
+      var id = v.id.trim();
+      if (!id || seen[id]) return;
+      var g = normalizeServerGender(v.gender);
+      if (g === 'unknown') return;
+      seen[id] = true;
+      cleaned.push({
+        id: id,
+        name: typeof v.name === 'string' && v.name ? v.name : id,
+        gender: g,
+        lang: typeof v.lang === 'string' && v.lang ? v.lang : 'en-US'
+      });
+    });
+    state.serverVoices = cleaned;
+    state.serverAvailable = !!(info && info.available) && cleaned.length > 0;
+  }
+
   function optionLabel(id) {
     for (var i = 0; i < VOICE_OPTIONS.length; i++) {
       if (VOICE_OPTIONS[i].id === id) return VOICE_OPTIONS[i];
     }
     if (localNameFromId(id)) return localOptionLabel(id);
+    if (serverEngineVoice(id)) return serverOptionLabel(id);
     return { id: id, zh: id, en: id, gender: 'unknown', kind: 'unknown' };
   }
 
@@ -123,6 +240,7 @@
     if (id === 'edge-female') return 'female';
     if (id === 'edge-male') return 'male';
     if (localNameFromId(id)) return voiceGender(localNameFromId(id));
+    if (serverEngineVoice(id)) return serverVoiceGender(id);
     return 'unknown';
   }
 
@@ -256,6 +374,19 @@
       return { id: o.id, zh: o.zh, en: o.en, available: available, gender: gender, kind: o.kind };
     });
     var seen = {};
+    // 本地 Kokoro 服务端声音：默认语音下拉也列出（用户可自选；不自动改全局默认）
+    var servers = state.serverVoices.map(function (v) {
+      var id = SERVER_VOICE_PREFIX + v.id;
+      var lab = serverOptionLabel(id);
+      return {
+        id: id,
+        zh: lab.zh,
+        en: lab.en,
+        available: isServerVoiceAvailable(id),
+        gender: lab.gender,
+        kind: 'server'
+      };
+    });
     var locals = getEnglishVoices().filter(isLocalVoice).filter(function (v) {
       if (seen[v.name]) return false;
       seen[v.name] = true;
@@ -265,16 +396,16 @@
       var lab = localOptionLabel(id);
       return { id: id, zh: lab.zh, en: lab.en, available: true, gender: lab.gender, kind: 'local' };
     });
-    return fixed.concat(locals);
+    return fixed.concat(servers, locals);
   }
 
-  // 角色下拉只列「当前可用 + 性别明确（male/female）」的本地具体声 / Edge 声，
+  // 角色下拉只列「当前可用 + 性别明确（male/female）」的本地具体声 / Edge 声 / Kokoro 声，
   // 避免选到 unknown 性别导致“一男一女”落空；'local' 自动不参与角色选择。
   function getRoleVoiceOptions() {
     return getVoiceOptions().filter(function (o) {
       if (!o.available) return false;
       if (o.gender !== 'male' && o.gender !== 'female') return false;
-      if (o.kind !== 'local' && o.kind !== 'edge') return false;
+      if (o.kind !== 'local' && o.kind !== 'edge' && o.kind !== 'server') return false;
       return o.id !== 'local';
     });
   }
@@ -291,21 +422,26 @@
     return side === 'left' ? 'left' : 'right';
   }
 
-  // 用户可选择的角色声音：只接受性别明确的 Edge 声 / 本地具体声
+  // 用户可选择的角色声音：只接受性别明确的 Edge 声 / 本地具体声 / Kokoro 服务端声
   function isRoleVoiceId(id) {
     if (id === 'edge-female' || id === 'edge-male') return true;
     if (localNameFromId(id)) {
       var g = voiceGender(localNameFromId(id));
       return g === 'male' || g === 'female';
     }
+    if (serverEngineVoice(id)) {
+      var sg = serverVoiceGender(id);
+      return sg === 'male' || sg === 'female';
+    }
     return false;
   }
 
-  // 已保存偏好只要是这两个形状就承认（本地具体名的性别启发式可能随浏览器变化），
+  // 已保存偏好只要属于受支持的形状就承认（本地具体名的性别启发式可能随浏览器变化），
   // 这样既不会静默丢弃/覆盖，也能在设置面板里显示“不可用 + 实际生效值”。
   function isStoredRoleVoiceId(id) {
     if (id === 'edge-female' || id === 'edge-male') return true;
-    return !!localNameFromId(id);
+    if (localNameFromId(id)) return true;
+    return !!serverEngineVoice(id);
   }
 
   function getDialogueVoicePreference(side) {
@@ -359,6 +495,12 @@
    * 绝不写 localStorage（只有用户显式选择才持久化）。
    */
   function roleDefaults() {
+    // Kokoro 可用时优先：右侧/我方 = af_heart（女），左侧/对方 = am_michael（男）。
+    // 默认全局语音 rte_voice 不受影响；两个默认都要求注册成功且后端 available。
+    if (isServerVoiceAvailable('kokoro:af_heart') && isServerVoiceAvailable('kokoro:am_michael')) {
+      return { right: 'kokoro:af_heart', left: 'kokoro:am_michael' };
+    }
+
     var auto = defaultLocalVoiceForRoles();
     var locals = getEnglishVoices().filter(isLocalVoice);
     var right = null;
@@ -420,6 +562,15 @@
       var cloud = findCloudVoice(kind);
       if (cloud && !failedVoices[cloud.name]) return pref;
       return localIdForGender(kind);
+    }
+    if (serverEngineVoice(pref)) {
+      // 保存过 Kokoro 偏好：可用就继续用；不可用/未加载则回退同性别本地声，不改 localStorage
+      if (isServerVoiceAvailable(pref)) return pref;
+      var serverGender = serverVoiceGender(pref);
+      if (serverGender === 'male' || serverGender === 'female') {
+        return localIdForGender(serverGender);
+      }
+      return roleDefaults()[s];
     }
     var name = localNameFromId(pref);
     if (findLocalVoiceByName(name)) return pref;
@@ -489,10 +640,10 @@
     return 'https://fanyi.baidu.com/gettts?lan=' + lan + '&text=' + encodeURIComponent(text) + '&spd=' + spd + '&source=web';
   }
 
-  function playAudio(url, handlers, myGen) {
+  function playAudio(url, handlers, myGen, timeoutMs) {
     var a = getAudio();
     if (!a) {
-      if (handlers && handlers.onError) handlers.onError();
+      if (handlers && handlers.onError) handlers.onError('unsupported');
       return;
     }
     stopAudio();
@@ -515,13 +666,13 @@
       if (handlers && handlers.onStart) handlers.onStart();
     }
 
-    function fail() {
+    function fail(reason) {
       if (finished) return;
       finished = true;
       clearTimer();
       detach();
       try { a.pause(); } catch (e) {}
-      if (handlers && handlers.onError) handlers.onError();
+      if (handlers && handlers.onError) handlers.onError(reason || 'network');
     }
 
     function done() {
@@ -535,7 +686,7 @@
     a.oncanplay = markStart;
     a.onplaying = markStart;
     a.onended = function () { if (myGen !== stopGen) return; done(); };
-    a.onerror = function () { if (myGen !== stopGen) return; fail(); };
+    a.onerror = function () { if (myGen !== stopGen) return; fail('network'); };
 
     a.src = url;
     try { a.load(); } catch (e) {}
@@ -545,15 +696,16 @@
       a.playbackRate = state.rate;
     } catch (e) {}
     var p = null;
-    try { p = a.play(); } catch (e) { fail(); return; }
+    try { p = a.play(); } catch (e) { fail('network'); return; }
     if (p && typeof p.catch === 'function') {
-      p.catch(function () { if (myGen === stopGen) fail(); });
+      p.catch(function () { if (myGen === stopGen) fail('network'); });
     }
 
+    var effectiveTimeout = timeoutMs || AUDIO_TIMEOUT_MS;
     timer = setTimeout(function () {
       if (myGen !== stopGen) return;
-      if (!started && !finished) fail();
-    }, AUDIO_TIMEOUT_MS);
+      if (!started && !finished) fail('timeout');
+    }, effectiveTimeout);
   }
 
   function speakOnline(text, id, handlers, myGen) {
@@ -589,6 +741,61 @@
     }
 
     next();
+  }
+
+  // ---------------- 本地 Kokoro 服务端声音 ----------------
+
+  function serverAudioUrl(engineVoice, text) {
+    var base = window.RTE_API_BASE || '';
+    return (
+      base +
+      '/api/v1/tts?voice=' +
+      encodeURIComponent(engineVoice) +
+      '&text=' +
+      encodeURIComponent(text)
+    );
+  }
+
+  // 播放服务端合成的 WAV；超时/HTTP/网络/播放错误 → 同性别本地声 + 一次回退提示。
+  // 所有回调都校验 myGen === stopGen，stop() 之后不会补播。
+  function speakServer(text, id, handlers, myGen) {
+    var engineVoice = serverEngineVoice(id);
+
+    function fallback(reason) {
+      if (myGen !== stopGen) return;
+      stopAudio();
+      var gender = serverVoiceGender(id);
+      var localVoice = pickLocalVoice(gender === 'male' || gender === 'female' ? gender : null);
+      var toId = localVoice ? 'local:' + localVoice.name : 'local';
+      emitFallback(fallbackInfo(id, toId, reason));
+      if (localVoice && supported) {
+        startUtterance(myGen, text, localVoice, handlers, false, toId);
+      } else if (handlers && handlers.onEnd) {
+        handlers.onEnd();
+      }
+    }
+
+    if (!audioSupported || !engineVoice) {
+      fallback('unsupported');
+      return;
+    }
+
+    playAudio(
+      serverAudioUrl(engineVoice, text),
+      {
+        onStart: function () {
+          if (myGen === stopGen && handlers && handlers.onStart) handlers.onStart();
+        },
+        onEnd: function () {
+          if (myGen === stopGen && handlers && handlers.onEnd) handlers.onEnd();
+        },
+        onError: function (reason) {
+          fallback(reason === 'timeout' ? 'timeout' : 'network');
+        }
+      },
+      myGen,
+      SERVER_AUDIO_TIMEOUT_MS
+    );
   }
 
   // ---------------- Web Speech ----------------
@@ -739,6 +946,29 @@
       speakOnline(text, id, handlers, myGen);
       return;
     }
+    if (serverEngineVoice(id)) {
+      var tooLong = typeof text === 'string' && text.length > SERVER_MAX_TEXT_LENGTH;
+      if (!tooLong && isServerVoiceAvailable(id)) {
+        speakServer(text, id, handlers, myGen);
+        return;
+      }
+      // 文本超过服务端上限或服务端声音不可用（后端暂时失败/未注册）：
+      // 直接用同性别本地声，不向后端发注定失败的请求，也不弹出“连不上”提示。
+      if (!supported) {
+        if (handlers && handlers.onEnd) handlers.onEnd();
+        return;
+      }
+      var serverGender = serverVoiceGender(id);
+      var localForServer = pickLocalVoice(
+        serverGender === 'male' || serverGender === 'female' ? serverGender : null
+      );
+      if (localForServer) {
+        startUtterance(myGen, text, localForServer, handlers, true, 'local:' + localForServer.name);
+      } else if (handlers && handlers.onEnd) {
+        handlers.onEnd();
+      }
+      return;
+    }
     if (!supported) {
       if (handlers && handlers.onEnd) handlers.onEnd();
       return;
@@ -862,6 +1092,8 @@
     getDialogueVoice: getDialogueVoice,
     getDialogueVoicePreference: getDialogueVoicePreference,
     setDialogueVoice: setDialogueVoice,
-    getVoiceLabel: getVoiceLabel
+    getVoiceLabel: getVoiceLabel,
+    // 注册后端 /api/v1/tts/voices 的返回（null/失败时传 null 即可）
+    registerServerVoices: registerServerVoices
   };
 })();

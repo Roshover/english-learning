@@ -22,3 +22,6 @@ coverage/
 
 # 本地 TTS 模型与试点运行时（不入库）
 server/models/
+
+# 本地 TTS 磁盘缓存（运行时生成，不入库）
+server/data/tts-cache/

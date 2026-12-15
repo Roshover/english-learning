@@ -18,7 +18,9 @@ import { createAuthRouter } from './routes/auth.js';
 import { createContentRouter } from './routes/content.js';
 import { createDictionaryRouter } from './routes/dictionary.js';
 import { createReviewRouter } from './routes/review.js';
+import { createTtsRouter } from './routes/tts.js';
 import { createUserDataRouter } from './routes/userData.js';
+import { TtsService } from './tts/service.js';
 
 /**
  * 前端静态资源根目录 = 仓库根（index.html / css / js / data 所在的地方）。
@@ -26,8 +28,16 @@ import { createUserDataRouter } from './routes/userData.js';
  */
 const WEB_ROOT = path.resolve(import.meta.dirname, '../..');
 
-export function createApp(db: DatabaseSync): express.Express {
+export interface CreateAppOptions {
+  /** 可替换的 TTS 服务（测试注入 fake 引擎/临时目录）；省略时用默认配置 */
+  ttsService?: TtsService;
+}
+
+export function createApp(db: DatabaseSync, options: CreateAppOptions = {}): express.Express {
   const app = express();
+
+  // TTS 服务构造不会加载模型；模型直到首次真正合成时才懒加载。
+  const ttsService = options.ttsService ?? new TtsService();
 
   // 解析 JSON 请求体；1mb 上限够用，也避免超大请求打满内存。
   app.use(express.json({ limit: '1mb' }));
@@ -43,6 +53,7 @@ export function createApp(db: DatabaseSync): express.Express {
   app.use('/api/v1', createAuthRouter(db));
   app.use('/api/v1', createUserDataRouter(db));
   app.use('/api/v1', createReviewRouter(db));
+  app.use('/api/v1', createTtsRouter(ttsService));
 
   // 静态托管之前先挡掉不该公开的路径（见 isPrivatePath 的说明）。
   app.use(blockPrivatePaths);

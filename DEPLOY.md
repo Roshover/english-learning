@@ -22,6 +22,8 @@
   改 `README.md`、`_TEMPLATE.json` 或未登记的场景文件不会触发重新导入。
 - 词典：`server/seed/dict-core.js`（15000 词条 + 17098 变形）**不在启动同步范围内**，需要单独 `npm run import:dict`。
 - 前端只通过 `/api/v1` 取内容；`file://` 打开会提示改用 `http://localhost:3000`。
+- 本地语音（可选）：后端提供 `/api/v1/tts`（Kokoro q8，CPU 推理）；模型文件约 92MB、**不在仓库里**，需部署时单独放到
+  `server/models/kokoro-v1.0-en/` 或 `KOKORO_MODEL_DIR` 指向的位置。缺少模型时服务照常启动，只是 Kokoro 不可用（接口 503、前端回退本地语音）。
 
 ### 内容来源表
 
@@ -40,6 +42,8 @@
 - 一个**持久化磁盘**（SQLite 是单文件数据库），或者改用托管 Postgres（见第 5 节，尚未实现）。
 - 部署时把**整个仓库**都带上：后端要托管根目录的 `index.html`、`css/`、`js/`，启动时还要读取根目录的 `content/`。
 - `server/node_modules` 在部署环境安装即可（按 `package-lock.json` 执行 `npm install`）。
+- 如果要启用 Kokoro 本地语音：把 `kokoro-v1.0-en/` 模型目录（至少 `config.json`、`tokenizer.json`、`tokenizer_config.json`、
+  `onnx/model_quantized.onnx`）放到服务器上；预留数百 MB 内存与 CPU 余量（`onnxruntime-node` 平台二进制由 `npm install` 安装）。
 
 ## 2. 环境变量
 
@@ -48,6 +52,8 @@
 | `PORT` | 平台通常会注入 | 监听端口，默认 3000 |
 | `DB_PATH` | 建议显式设置 | SQLite 文件路径，例如 `/var/data/app.db`；目录需持久化 |
 | `JWT_SECRET` | **当前不使用** | 认证用不透明令牌 + 数据库会话，不签发 JWT；保留给将来扩展 |
+| `KOKORO_MODEL_DIR` | 用 Kokoro 时设置 | 本地 Kokoro 模型目录（默认 `models/kokoro-v1.0-en`，相对 `server/` 解析；也可写绝对路径） |
+| `TTS_CACHE_DIR` | 建议用持久盘 | TTS 磁盘缓存目录（默认 `data/tts-cache`，相对 `server/` 解析）；不持久化只影响首次延迟 |
 
 ## 3. 构建与首次启动
 
@@ -56,6 +62,7 @@ cd server
 npm install          # 按 package-lock.json 安装依赖
 npm run build        # tsc 编译 + 把 src/migrations/*.sql 复制到 dist/migrations
 npm run import:dict  # 首次：把 seed/dict-core.js 词典导入数据库（会先自动建表/迁移）
+npm run tts:warm     # 可选：预热 content/ 对话行的 Kokoro 音频（需要模型；不碰数据库）
 npm start            # 生产启动：node dist/index.js；启动时自动校验并导入 content/ 内容
 ```
 
@@ -74,6 +81,20 @@ npm start            # 生产启动：node dist/index.js；启动时自动校验
 - SQLite 数据在 `DB_PATH` 指向的单个文件里，**容器重建 / 无持久盘会丢数据**。
 - 记得把 `DB_PATH` 指到持久卷；备份直接复制 `.db` 文件（以及同目录的 `-wal` / `-shm`）。
 - 单实例即可；多实例共享同一个 SQLite 文件不是推荐做法。
+
+## 4.1 本地 Kokoro 语音（可选）
+
+- **模型必须单独提供**：本仓库不含模型文件（`server/models/` 被 gitignore）。把 `kokoro-v1.0-en/` 放到
+  `server/models/`，或设置 `KOKORO_MODEL_DIR`；必需文件为 `config.json`、`tokenizer.json`、`tokenizer_config.json`、
+  `onnx/model_quantized.onnx`（q8，约 92MB）。`voices/*.bin` 只是留档，运行时用的是 `kokoro-js` npm 包自带的声音文件。
+- **安装依赖要带原生二进制**：`npm install` 会安装 `onnxruntime-node` 等；请在目标平台（Linux / Windows）执行安装，
+  不要直接拷贝别的平台的 `node_modules`。
+- **运行时禁网、懒加载**：只在首次合成时加载模型（约 1 秒），`/tts/voices` 不加载；模型加载失败/缺失只影响该接口（503），服务不会崩。
+- **资源与并发**：q8 本机实测 Node 常驻约数百 MB、合成时约用满多核；一条 3 秒台词约 1.8–2.2 秒（长句更久）。后端单并发 + 最多 16 条排队
+  （超出 503），建议**单实例**部署，开启前先预热（`npm run tts:warm`，当前内容 47 行 × 3 声音）。多实例部署时每个进程都会各自加载一份模型。
+- **缓存**：默认写 `server/data/tts-cache/`；如要跨重启/发布保留预热结果，把 `TTS_CACHE_DIR` 指到持久盘。缓存文件是可再生的，不必备份。
+- **前端降级**：模型不可用/请求失败/超时（30s）时前端回退同性别本地声并提示，不影响默认语音、在线语音与内容加载。
+- **部署路线（自管服务器 / PaaS 等）仍待用户决定**，本节只列注意事项，不替用户选型。
 
 ## 5. 从 SQLite 迁到托管 Postgres（尚未实现）
 
@@ -112,6 +133,8 @@ npm start            # 生产启动：node dist/index.js；启动时自动校验
   - 生产环境：重启服务即可（启动时 hash 变化会自动重新导入）；如果不想重启，可在部署环境执行 `cd server && npm run import`，然后让前端刷新页面（接口读的是数据库）。
   - 建议改完先跑 `cd server && npm run check:content` 或仓库根 `node tools/check-content.mjs`。
 - 改了代码：`npm run build && npm start`（或平台自动构建）。数据库会被保留（只要 `DB_PATH` 在持久盘上）。
+- 改了模型/声音白名单：更新模型文件或 `TTS_CACHE_DIR` 后重启服务；模型或音频格式变化时记得同步调整缓存 key 版本（`src/tts/cache.ts` 的 `CACHE_KEY_VERSION`）并清空旧缓存。
+- 音色/对话台词变化后：重新执行 `npm run tts:warm`（缓存命中自动跳过，只补缺失）。
 
 ---
 
@@ -125,6 +148,7 @@ npm start            # 生产启动：node dist/index.js；启动时自动校验
 | 精学单词 | ❌ | ✅ 服务端随机词 |
 | SM-2 复习 | ❌ | ✅ |
 | 内容来源 | — | `content/*.json`，启动自动校验导入 |
+| 本地 Kokoro 语音 | ❌ | ✅（模型文件单独准备；缺失时自动回退本地语音） |
 | 成本 | — | 需要 Node 运行环境 + 持久盘 |
 
 > 平台选型（国内服务器 / 香港服务器 / PaaS）尚未由用户决定，勿在文档里替用户拍板。

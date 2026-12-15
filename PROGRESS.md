@@ -1,13 +1,13 @@
 # 项目进度与交接记录
 
-> 最后更新：2026-12-15（语音阶段 1 已上线；Kokoro 本地 TTS 试点已完成，待用户试听后决定是否接入）
-> 分支：`backend`　基于 `81c17f4`；内容源改造与语音阶段 1 均已通过 lead 独立验收（2026-12-15；提交见 git log）
+> 最后更新：2026-12-15（Kokoro 本地 TTS 正式接入：后端 `/api/v1/tts` + 前端 `kokoro:*` 声音；已通过 lead 独立验收）
+> 分支：`backend`　基于 `81c17f4` 之后；内容源改造、语音阶段 1、Kokoro 接入均已通过 lead 独立验收（2026-12-15；提交见 git log）
 > 最近 tag：`stage-docs`
 > 这份文件是给「下一次继续做」用的：现状、怎么验证、待办、以及必须由用户拍板的决策。
 
 ---
 
-## 最新：Kokoro 本地 TTS 试点（2026-12-15，阶段 2，待用户试听/决策）
+## Kokoro 本地 TTS 试点（2026-12-15，阶段 2 选型依据；已正式接入，见下一节）
 
 - 模型与试点运行时在 `E:\english_project\server\models\`（E 盘、已加入 `.gitignore` 的 `server/models/`，不入库）。
   C 盘无模型/HuggingFace/npm 缓存写入。
@@ -30,10 +30,66 @@
   - 14 个 WAV 均为 24 kHz/单声道/32-bit float，已通过头/时长/峰值/RMS 校验；
     三个 ONNX SHA256 与远端一致。
 - 详细报告：`server\models\_pilot\PILOT.md`（本地文件，不入库）。
-- 尚未接入应用：`server/package.json`、lockfile、server/frontend 代码、真实 DB 均未改；
-  当前唯一仓库改动是 `.gitignore` 追加 `server/models/`。
-- 待用户决定：试听后选 fp32（交互优先，内存约 1 GB）还是 q8（体积小/省内存但慢）；
-  确认后再做 `/api/v1/tts`（单例 + 串行/有限并发 + 结果缓存 + 按句切分，接入当前 `kind/gender` 语音注册表）。
+- 试点当时尚未接入应用；正式接入见下一节。
+- 用户试听后已选定：**q8 + af_heart（女）/ am_michael（男）/ am_puck（男）**；fp32 与中文不接入。
+
+---
+
+## 最新（2026-12-15）：Kokoro 本地 TTS 正式接入（已通过 lead 独立验收）
+
+用户已确认选型：英文 **q8**（`kokoro-js@1.2.1` + `@huggingface/transformers@3.8.1` + `Kokoro-82M-v1.0-ONNX` 的 `onnx/model_quantized.onnx`），设备 CPU；声音 `af_heart`（女）、`am_michael`（男）、`am_puck`（男）。用户不要 fp32 / 中文路线接入；试点文件未改未删。
+
+### 实现
+
+- 依赖：`server/package.json` 新增精确版本 `kokoro-js: 1.2.1`、`@huggingface/transformers: 3.8.1`；`server/package-lock.json` 更新。`npm install` 在 `server/` 下执行，cache/TMP 指向 `server/models/_pilot/{npm-cache,tmp}`（E 盘）；C 盘（`AppData\Local\npm-cache` 等）无新增写入。
+- 后端新增：`server/src/tts/{voices,model,engine,service,queue,cache,wav,errors}.ts`、`server/src/routes/tts.ts`、`server/src/scripts/warm-tts.ts`；`app.ts` 注入 `TtsService`（构造不加载模型）；`env.ts` 增加 `KOKORO_MODEL_DIR` / `TTS_CACHE_DIR`（默认相对 `server/` 解析，与启动 cwd 无关）；`package.json` 加 `tts:warm`，`test` 加 `src/tts.test.ts`；`eslint.config.mjs` / `.prettierignore` 忽略本地 `models/`；根 `.gitignore` 增加 `server/data/tts-cache/`。
+- 接口（`/api/v1`，公开）：
+  - `GET /tts/voices` → `{ok:true,data:{provider:'kokoro',available,model:'kokoro-v1.0-en',dtype:'q8',voices:[{id,name,gender,lang}×3]}}`；不加载模型，`available` 只看必需文件是否存在。
+  - `GET /tts?voice=&text=` → 200 原始 `audio/wav`（16-bit PCM 单声道 24kHz；`Content-Length`、`Cache-Control: public, max-age=86400`、`X-TTS-Cache: hit|miss`），失败 JSON 信封：400 `VALIDATION_ERROR`（voice 非白名单 / 缺 text / 空 / 超 400 字符）、503 `TTS_UNAVAILABLE`（模型缺失或加载失败）、503 `TTS_BUSY`（排队上限）、500 `TTS_FAILED`（合成失败）。
+- 关键设计：懒加载（首次合成才 `KokoroTTS.from_pretrained`）；离线（`allowRemoteModels=false`、`localModelPath`、`useFSCache=false`、`useBrowserCache=false`）；模型缺失/加载失败不崩、允许后续重试；单实例串行队列（进行中 1 + 排队上限 16，超出 503），相同 key 并发复用 in-flight Promise；缓存命中不进队列、不加载模型；磁盘缓存 sha256 key（provider/model/dtype/voice/speed/format/text）、原子写入、损坏按未命中重建；输出 16-bit PCM WAV（不直接暴露 32-bit float）。
+- 预热：`npm run tts:warm`（内容加载器读取 `content/`，不碰 DB）；全量实跑 **141 请求（47 行 × 3 声）全部新合成、0 失败、530.7 秒；缓存 141 个 WAV / 37.14 MiB**。缓存命中复跑 141 请求全命中、0 合成、0.0 秒；单声过滤（`af_heart` / `am_puck`）各 47 请求全命中。Windows PowerShell 5.1 下 npm 偶尔不转发 `--` 后的参数，脚本支持 `TTS_WARM_VOICES` / `npm_config_voices` 兜底（文档已写明）。测试后当前缓存 150 个 WAV / 41.43 MiB（含 E2E 验证文本与浏览器单词测试新增）；均为被 gitignore 的本地缓存，不入库。
+- 前端：`js/api.js` 新增 `getTtsVoices()`；`js/app.js` 加载内容时并行请求 voices（失败静默兜底为不可用，不阻塞内容、不重复请求），成功后先 `Speech.registerServerVoices` 再 `router()`；`js/speech.js` 支持 `kind:'server'`、`kokoro:<voice>`，默认角色声优先 right=`kokoro:af_heart` / left=`kokoro:am_michael`（可选 `am_puck`），**默认全局 `rte_voice` 不自动改**（新用户仍 `local`），已保存 kokoro 偏好不可用时回退同性别本地声且不覆盖，服务端播放超时 30s、失败 `emitFallback`（fromId=`kokoro:…`，toId=实际本地声）、stop 后不补播、>400 字符直接本地、沿用 `<audio>` 与 `RTE_API_BASE`；保留所有既有 localStorage 键与本地 / Edge / 在线 / 百度 Referer 逻辑。
+- 文档：`server/README.md`、根 `README.md`、`DEPLOY.md`、`server/.env.example` 更新；`content/`、`server/models/_pilot`、`bill_edit/`、真实 `server/data/app.db` 未动；未 commit/push/tag。
+
+### 自测与验收证据（本机，2026-12-15）
+
+- 质量门：`cd server && npm test` → **72/72 通过（新增 9 条 TTS 测试，fake 引擎，不加载真实模型）**；`npm run typecheck`、`npm run lint`、`npm run format:check`、`npm run build` 全部通过。
+- 真实模型服务 E2E（`E:\rte-verify\tts-builder-e2e.mjs`，临时 DB 副本、临时端口、`node --import tts-block-network.mjs dist/index.js` 阻断 fetch）：**45/45 通过**；三声均返回 200 `audio/wav`（16-bit PCM 单声道 24kHz、非静音），二次请求 `X-TTS-Cache: hit` 且字节一致；0 次 BLOCKED fetch；`KOKORO_MODEL_DIR` 指向空目录时服务正常启动、`voices.available=false`、`/tts` 返回 503 `TTS_UNAVAILABLE`（即使该文本已有缓存）；503 响应不泄漏路径/堆栈。日志：`E:\rte-verify\tts-builder-e2e.log`。
+- 真实 Chrome（headful，临时 profile、临时 DB、临时端口、预热缓存）：**42/42 通过**；新 profile：3 个 `kokoro:` 声音、right/left 默认 `af_heart` / `am_michael`、默认语音 `local`；设置面板可选三者并持久化 `am_puck`；I18N 中英标签切换；guest/staff 真实播放 `/api/v1/tts`（`af_heart` / `am_puck`，`X-TTS-Cache: hit`，无回退、无 console error）；默认 `local` 时单词走本地、默认选 Kokoro 时单词走 `/api/v1/tts`；连读 25 句全部按角色声音，热缓存下相邻句间隔 max 38ms / avg 24ms（整段音频 150.6s，服务器缓存命中 25/25、浏览器缓存 2 句）；CDP 阻断 TTS 请求：guest/staff 分别回退同性别本地男女声并提示（实测 72ms），fromId/toId 正确，stop 后不补播；voices 接口被阻断时内容仍加载、角色回退本地、已保存偏好不被覆盖、只请求一次、无未处理 rejection；首页 2 卡/4 tab、hotel 25/15/5、patterns 36/10、API-only 与词库、Referer meta 及有道/百度请求不带 Referer 均正常。日志：`E:\rte-verify\tts-builder-browser.log`。
+- 其他脚本（仓库外 `E:\rte-verify\`，不入库）：`tts-speech-harness.mjs`（Node 下 speech.js 逻辑）21/21、`tts-voices-fail-debug.mjs`；浏览器测试未注册账号、未写真实 DB，临时 DB/profile 已清理。
+
+### Lead 独立验收（2026-12-15，全部通过）
+
+- **质量门复跑**：`cd server && npm test` **72/72**；`typecheck` / `lint` / `format:check` / `build` 全部 exit 0。
+- **后端真实模型 E2E**（`E:\rte-verify\lead-tts-e2e.mjs`）：**21/21**。临时 DB 副本 + 临时缓存 + `fetch` 阻断预加载：
+  - `/api/v1/tts/voices` 返回 available=true、q8、三个声音元数据（心/男/男）；不加载模型。
+  - af_heart / am_michael / am_puck 真实合成均返回 200 `audio/wav`，16-bit PCM 单声道 24kHz、非静音；
+    首次 `X-TTS-Cache: miss`、同文本二次 `hit` 且字节一致。
+  - 缺 voice/非法 voice/缺 text/空 text/超 400 字符/重复参数均返回 400 JSON 信封；
+    `KOKORO_MODEL_DIR` 指向空目录时服务仍正常启动，voices.available=false、`/tts` 返回 503 `TTS_UNAVAILABLE`（即使已有缓存），内容接口仍 200、不泄漏路径/堆栈；全程 0 次 fetch。
+- **浏览器真实链路**（`E:\rte-verify\lead-tts-web.mjs`，有界面 Chrome，临时 profile/DB/缓存副本）：**21/21**。
+  - 新 profile：3 个 `kokoro:` 声音及性别正确；默认角色 right=`kokoro:af_heart`、left=`kokoro:am_michael`；
+    默认全局语音仍 `local`；角色下拉与默认语音下拉都能看到 Kokoro 三声。
+  - guest/staff 台词真实点击后分别请求 `voice=af_heart` / `am_michael` 并实际播放、无回退；
+    设置面板切换 `am_puck` 后刷新仍生效，staff 随后请求 `voice=am_puck`。
+  - CDP 阻断 TTS 请求后，guest 回退到同性别本地女声（Zira 系），回退事件 `fromId=kokoro:af_heart`、`toId` 为实际本地声；
+    首页 2 卡/4 tab、hotel 25/15/5、patterns 36/10 基线不变，无 JS 异常 / console.error。
+- **API-only 回归**（`E:\rte-verify\lead-web-api-only.mjs`）：**24/24**。
+- **预热缓存覆盖**（`E:\rte-verify\lead-check-tts-cache.mjs`）：47 条去重对话文本 × 3 声音 = **141 个缓存 key 全部存在**；
+  当前缓存 150 个 WAV（含额外验证文本），全部为合法 16-bit PCM 单声道 24kHz，0 损坏。
+- **真实库与磁盘**：`server/data/app.db` 仍为 `user_version=5`、`users=0`、内容未变（本阶段所有验证只用临时库副本）；
+  C 盘无新增模型/HuggingFace/npm 缓存；模型/试点/缓存均在 `server/models/` 与 `server/data/tts-cache/`（均 gitignore）。
+- 用户明确不需要中文；运行时只注册英文 q8 的 3 个声音，中文 v1.1-zh 与 fp32 仅作为本地试点文件保留，未被应用引用。
+
+### 风险 / 未做
+
+- q8 CPU 推理慢：一条 3 秒台词约 1.8–2.2 秒，长句 5–8 秒；首次还含约 1 秒模型加载。后端单实例串行队列，公网多人同时点读会排队（上限 16，超出 503；前端回退本地声并提示）。建议部署时单实例并预热。
+- 模型文件（q8 约 92MB + 必需 config/tokenizer）不入库，部署需单独提供；`voices/*.bin` 可省略，但 `kokoro-js` npm 包必须完整安装；Linux 部署需在目标平台 `npm install` 以取得 `onnxruntime-node` 二进制。
+- 只开放 3 个英文声音；中文路线暂不接入（用户已明确）。单次文本上限 400 字符；更长文本前端直接走本地，不做服务端切句。
+- 缓存 key 版本需在模型 / 音频格式变化时手动递增（`src/tts/cache.ts` 的 `CACHE_KEY_VERSION`）。
+- `/api/v1/tts` 无鉴权、无限流（仅白名单 + 长度 + 队列防护）；上线公网前建议在反向代理加限流；部署路线仍待用户决定。
+- 默认全局语音没有自动改成 Kokoro（按用户要求）；若以后想改需另行确认。
+- lead 已独立验收（见上）；本次提交见 git log（未建 tag）。之后可考虑模型分发 / 部署清单与多实例限流。
 
 ---
 
@@ -90,7 +146,7 @@
 
 ### 遗留 / 风险 / 阶段 2
 
-- **阶段 2 待做：Kokoro 试点**（以及可能的更多音色）本阶段未开始；未引入任何模型、依赖或后端改动。
+- **阶段 2 已完成**：Kokoro 试点与正式接入（见文首）；本阶段（语音阶段 1）当时未引入模型。
 - 角色声音依赖本机语音清单与名称启发式；Windows Chrome / Edge 已实测，其他平台 / 浏览器可能只有一种性别或语音名不在启发式表内（会回退或不进入角色下拉）。
 - 角色下拉按设计不提供 `local` 自动、有道、百度（性别未知或非 Web Speech）；只可选具体本地男 / 女声或 Edge 云端男 / 女声。
 - 云端角色失败后本次会话内该侧直接走本地回退（沿用原 failedVoices 语义）；要再次尝试云端需在设置里重新选择该声音，已保存值不会被覆盖。
